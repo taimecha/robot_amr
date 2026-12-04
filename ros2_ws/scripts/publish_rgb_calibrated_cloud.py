@@ -115,7 +115,7 @@ class CalibratedCloud(Node):
         )
 
     def on_depth(self, msg):
-        if self.rays is None:
+        if self.rays is None or self.publisher.get_subscription_count() == 0:
             return
         if (msg.width, msg.height) != self.info_key[:2] or msg.header.frame_id != self.frame_id:
             self.get_logger().warn("Depth size/frame differs from RGB calibration", throttle_duration_sec=5.0)

@@ -8,6 +8,7 @@ It publishes measurements and previews only, never robot commands.
 from collections import deque
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import signal
@@ -39,8 +40,9 @@ class TargetNode(CameraReceiver):
     def __init__(self, args):
         super().__init__(args, node_name='pallet_target')
         self.last_source_log = float('inf')
-        self.pending_images = {'rgb': deque(maxlen=12), 'depth': deque(maxlen=16)}
-        self.pending_color_info = deque(maxlen=16)
+        self.pending_images = {'rgb': deque(maxlen=16), 'depth': deque(maxlen=20)}
+        self.recent_rgb_msgs = deque(maxlen=30)
+        self.pending_color_info = deque(maxlen=20)
         self.pending_seed = None
         self.input_diagnostics = {}
         self.processing_diagnostics = {}
@@ -170,6 +172,8 @@ class TargetNode(CameraReceiver):
                 callback_gap_ms=(wall-previous.get('received_wall_s', wall))*1000,
                 capture_age_ms=(self.get_clock().now().nanoseconds-stamp_ns(msg))/1e6)
             self.pending_images[stream].append((msg, wall))
+            if stream == 'rgb' and not self.r3_tracking_paused:
+                self.recent_rgb_msgs.append((stamp_ns(msg), msg))
 
     def receive_info(self, stream, msg):
         with self.lock:
@@ -277,6 +281,19 @@ def process_pair(pair, args, node, estimator):
         raise ValueError('SYNC_WAIT: ' + status)
     depth = decode_image(depth_msg, depth=True)
     seed = node.take_seed(stamp_ns(rgb_msg))
+    if seed is not None and not estimator.tracker.active:
+        # Bridge any RGB gap between seed capture and current pair using cached raw RGB frames.
+        with node.lock:
+            bridge_msgs = [(ts, m) for ts, m in node.recent_rgb_msgs
+                           if seed['stamp_ns'] < ts < stamp_ns(rgb_msg)]
+        last_ts = seed['stamp_ns']
+        for ts, m in bridge_msgs:
+            if ts - last_ts >= 150_000_000:
+                try:
+                    estimator.remember_rgb(decode_image(m), ts)
+                    last_ts = ts
+                except (ValueError, cv2.error):
+                    pass
     measurement = estimator.process(image, depth, intrinsics, stamp_ns(rgb_msg), seed)
     age = (node.get_clock().now().nanoseconds - stamp_ns(rgb_msg)) / 1e9
     if not -.1 <= age <= args.max_result_age_ms / 1000:
@@ -340,6 +357,8 @@ def process_pair(pair, args, node, estimator):
 def main():
     args = parse_args('tracker')
     cv2.setNumThreads(1)
+    if os.environ.get('RMW_IMPLEMENTATION', 'rmw_fastrtps_cpp') == 'rmw_fastrtps_cpp':
+        os.environ['RMW_FASTRTPS_PUBLICATION_MODE'] = 'ASYNCHRONOUS'
     rclpy.init()
     node = TargetNode(args)
     estimator = RGBDTargetEstimator(args)
@@ -380,8 +399,8 @@ def main():
                 if now-last_pair > args.max_age_ms / 1000 and now-last_invalid > .2:
                     # Numbers become invalid now. Preserve visual state only
                     # within its separate 500-ms optical-flow gap limit.
-                    if now-last_pair > .5:
-                        estimator.reset('camera RGB-D input gap exceeded 500 ms')
+                    if now-last_pair > 1.2:
+                        estimator.reset('camera RGB-D input gap exceeded 1200 ms')
                     node.publisher.publish(empty_message(node.get_clock().now().to_msg(), node.status))
                     node.publish_tracking(estimator, node.status)
                     last_invalid = now

@@ -20,6 +20,8 @@ retry_home=0
 teach_delivery=0
 deliver_after_pickup=0
 auto_mode=0
+require_cargo=1
+require_green=1
 resume_run=''
 while [[ $# -gt 0 ]]; do
 case "$1" in
@@ -42,6 +44,8 @@ case "$1" in
   --teach-delivery) teach_delivery=1; localization=amcl; shift ;;
   --deliver-after-pickup) deliver_after_pickup=1; shift ;;
   --auto) auto_mode=1; shift ;;
+  --allow-empty-pallet) require_cargo=0; shift ;;
+  --allow-any-color-pallet) require_green=0; shift ;;
   --resume-delivery) [[ $# -ge 2 && $2 != --* ]] || { echo '--resume-delivery cần thư mục lượt đã nâng pallet.' >&2; exit 2; }; resume_run=$2; shift 2 ;;
   --help|-h)
     echo 'Usage: bash simulation/run_r3_live_trial.sh [--capture-only | --localization-only | --teach-delivery] [--localization amcl|odom] [--localization-timeout SECONDS] [--map ABS.yaml] [--initial-pose X Y YAW_DEG] [--rviz] [--nav-to-a | --nav-check-only | --recognize-here | --save-a] [--pickup [--retry-home] [--deliver-after-pickup]] [--a-file NEW.json] [--global-localization]'
@@ -220,12 +224,15 @@ start_perception() {
   fi
   echo 'Nạp model YOLO ở chế độ tạm dừng trước khi bắt đầu nhận diện.'
   local out_dir="${cycle_dir:-$run_dir}"
+  local perception_extra=()
+  [[ ${require_cargo:-1} -eq 0 ]] || perception_extra+=(--require-cargo)
+  [[ ${require_green:-1} -eq 0 ]] || perception_extra+=(--require-green)
   setsid 9>&- bash camera/detect_astra/scripts/open_pallet_target.sh \
     --model camera/detect_astra/data/runtime_models/best_v3_ncnn_model \
     --measurement-bias-yaml camera/detect_astra/config/calibration/pallet_target_bias_robot_2026_11_11.yaml \
     --measurement-evidence-dir "$out_dir/camera_evidence" \
     --heading-floor-reference --start-paused --max-fps 2 --track-max-fps 8 \
-    --preview-fps 2 --cpu-threads 2 >>"$out_dir/perception.log" 2>&1 &
+    --preview-fps 2 --cpu-threads 1 "${perception_extra[@]}" >>"$out_dir/perception.log" 2>&1 &
   perception_pid=$!
 }
 
@@ -419,7 +426,7 @@ run_repeat_cycle() {
   # costmaps and RViz always observe 3D obstacles without interruption.
   start_camera_obstacles
 
-  python3 9>&- simulation/r3_reset_cycle.py --timeout 20
+  python3 9>&- simulation/r3_reset_cycle.py --timeout 20 || return $?
 
   setsid 9>&- python3 simulation/r3_trajectory_viz.py --run-dir "$run_dir" --cycle-dir "$cycle_dir" \
     >"$cycle_dir/trajectory_viz.log" 2>&1 &
@@ -436,8 +443,13 @@ run_repeat_cycle() {
 
   cycle_start_wall=$(date +%s.%N)
   local navigation_args=(--continuous-localization --shared-navigation)
-  python3 9>&- simulation/r3_recognition_goal.py navigate --map "$map_file" \
-    --goal "$goal_file" --output "$cycle_dir/navigation_to_A.json" "${navigation_args[@]}"
+  if ! python3 9>&- simulation/r3_recognition_goal.py navigate --map "$map_file" \
+      --goal "$goal_file" --output "$cycle_dir/navigation_to_A.json" "${navigation_args[@]}"; then
+    local nav_rc=$?
+    echo "Chu trình #$cycle_index: xe chưa tới đúng điểm A (mã lỗi $nav_rc); dừng lượt để không nhận diện sai vị trí." >&2
+    navigation_transition pause >/dev/null 2>&1 || true
+    return "$nav_rc"
+  fi
 
   if navigation_transition pause; then
     echo 'Đã tạm ngưng Nav2 để lấy pallet, giữ phiên cho chặng D.'
@@ -459,10 +471,14 @@ run_repeat_cycle() {
   python3 9>&- simulation/r3_enable_trial.py --map "$map_file" \
     --output "$cycle_dir/localization_at_A.json" --timeout 30 \
     2>&1 | tee 9>&- "$cycle_dir/localization_at_A.log"
+  local loc_rc=${PIPESTATUS[0]}
+  [[ $loc_rc -eq 0 ]] || return "$loc_rc"
 
   local home_args=(--execute --telemetry "$cycle_dir/lift_home_telemetry.jsonl")
   [[ $retry_home -eq 0 ]] || home_args+=(--retry-home)
   python3 9>&- simulation/r3_lift_control.py home "${home_args[@]}" 2>&1 | tee 9>&- "$cycle_dir/lift_home.log"
+  local home_rc=${PIPESTATUS[0]}
+  [[ $home_rc -eq 0 ]] || return "$home_rc"
 
   echo "Bắt đầu nhận diện YOLO và đo pallet RGB-D tại A (chu trình #$cycle_index)..."
   start_perception
@@ -482,6 +498,28 @@ run_repeat_cycle() {
     if [[ $prepare_rc -eq 3 ]]; then
       echo 'RGB-D mất dấu trước khi khóa đích; bắt đầu phiên YOLO mới, xe vẫn đứng yên.'
       sleep .2
+    elif [[ $prepare_rc -eq 6 ]]; then
+      python3 9>&- simulation/r3_perception_switch.py pause-yolo --wait-timeout 10 >/dev/null 2>&1 || true
+      if [[ ${auto_mode:-0} -eq 1 && -t 0 ]]; then
+        while true; do
+          echo ''
+          if ! read -r -p 'Không phải pallet có hàng. Nhập "r" rồi Enter để nhận diện lại tại A (hoặc "q" / Ctrl+C để thoát): ' rej_cmd; then
+            return 6
+          fi
+          if [[ "$rej_cmd" == q || "$rej_cmd" == Q ]]; then
+            return 6
+          fi
+          if [[ "$rej_cmd" == r || "$rej_cmd" == R ]]; then
+            echo 'Đang kiểm tra lại odom và bắt đầu phiên nhận diện mới tại A...'
+            ensure_control_odom_healthy "$cycle_dir" || return $?
+            break
+          fi
+          echo 'Chỉ nhận "r" để nhận diện lại tại A hoặc "q" để kết thúc.'
+        done
+      else
+        echo 'Xe đứng yên tại A (không di chuyển) do bị từ chối nhận diện.' >&2
+        return 6
+      fi
     elif [[ $prepare_rc -eq 5 ]]; then
       echo 'Đã nhận diện được pallet nhưng chưa có quỹ đạo hợp lệ; xem PLAN_BLOCKED phía trên.' >&2
       return "$prepare_rc"
@@ -499,12 +537,12 @@ run_repeat_cycle() {
     fi
   done
 
-  python3 9>&- simulation/r3_real_preflight.py --plan "$plan" --allow-provisional
+  python3 9>&- simulation/r3_real_preflight.py --plan "$plan" --allow-provisional || return $?
   kill -0 "$perception_pid" 2>/dev/null || {
     echo "Node đo pallet đã dừng; xem $cycle_dir/perception.log" >&2
     return 1
   }
-  python3 9>&- simulation/r3_perception_switch.py pause --wait-timeout 15
+  python3 9>&- simulation/r3_perception_switch.py pause --wait-timeout 15 || return $?
   setsid 9>&- ros2 launch camera/detect_astra/launch/r3_safety.launch.py plan:="$plan" diagnostics_dir:="$cycle_dir" \
     >"$cycle_dir/safety.log" 2>&1 &
   safety_pid=$!
@@ -514,7 +552,7 @@ run_repeat_cycle() {
     sleep .1
   done
   kill -0 "$safety_pid" 2>/dev/null || { echo "Bộ dừng vật cản đã dừng; xem $cycle_dir/safety.log" >&2; return 1; }
-  ensure_control_odom_healthy "$cycle_dir"
+  ensure_control_odom_healthy "$cycle_dir" || return $?
 
   local rep_trial_mode=(--pickup --deliver-after-pickup --yes)
   set +e
@@ -538,7 +576,7 @@ run_repeat_cycle() {
   control_odom_pid=''
   stop_owned "$perception_pid"
   perception_pid=''
-  deliver_pallet "$cycle_dir/trial/mission_result.json"
+  deliver_pallet "$cycle_dir/trial/mission_result.json" || return $?
   cycle_end_wall=$(date +%s.%N)
   render_cycle_outputs
 }
@@ -930,6 +968,28 @@ while true; do
   if [[ $prepare_rc -eq 3 ]]; then
     echo 'RGB-D mất dấu trước khi khóa đích; bắt đầu phiên YOLO mới, xe vẫn đứng yên.'
     sleep .2
+  elif [[ $prepare_rc -eq 6 ]]; then
+    python3 9>&- simulation/r3_perception_switch.py pause-yolo --wait-timeout 10 >/dev/null 2>&1 || true
+    if [[ ${auto_mode:-0} -eq 1 && -t 0 ]]; then
+      while true; do
+        echo ''
+        if ! read -r -p 'Không phải pallet có hàng. Nhập "r" rồi Enter để nhận diện lại tại A (hoặc "q" / Ctrl+C để thoát): ' rej_cmd; then
+          exit 0
+        fi
+        if [[ "$rej_cmd" == q || "$rej_cmd" == Q ]]; then
+          exit 0
+        fi
+        if [[ "$rej_cmd" == r || "$rej_cmd" == R ]]; then
+          echo 'Đang kiểm tra lại odom và bắt đầu phiên nhận diện mới tại A...'
+          ensure_control_odom_healthy "$run_dir"
+          break
+        fi
+        echo 'Chỉ nhận "r" để nhận diện lại tại A hoặc "q" để kết thúc.'
+      done
+    else
+      echo 'Xe đứng yên tại A (không di chuyển) do bị từ chối nhận diện.' >&2
+      exit 6
+    fi
   elif [[ $prepare_rc -eq 5 ]]; then
     echo 'Đã nhận diện được pallet nhưng chưa có quỹ đạo hợp lệ; xem PLAN_BLOCKED phía trên. Không khởi động lại YOLO vì lỗi lập đường.' >&2
     exit "$prepare_rc"
@@ -1017,7 +1077,14 @@ if [[ "$mission_status" == PICKUP_COMPLETE ]]; then
           echo 'Chỉ nhận "r" để tiếp tục quay về A hoặc "q" để kết thúc.'
           continue
         fi
+        set +e
         run_repeat_cycle
+        rep_loop_rc=$?
+        set -e
+        if [[ $rep_loop_rc -eq 6 ]]; then
+          break
+        fi
+        [[ $rep_loop_rc -eq 0 ]] || exit "$rep_loop_rc"
       done
     fi
   fi

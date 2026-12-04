@@ -27,6 +27,9 @@
         <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
         <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
         <Wait wait_duration="0.5"/>
+        <ForceSuccess>
+          <ComputePathToPose goal="{goal}" path="{path}" planner_id="{selected_planner}" error_code_id="{compute_path_error_code}"/>
+        </ForceSuccess>
       </Sequence>
     </RecoveryNode>
   </BehaviorTree>

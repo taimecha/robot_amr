@@ -24,6 +24,10 @@ def parse_args(role, argv=None):
     parser.add_argument('--nms-iou', type=float, default=.30)
     parser.add_argument('--cpu-threads', type=int, default=2)
     parser.add_argument('--start-paused', action='store_true')
+    parser.add_argument('--require-cargo', action='store_true',
+                        help='Accept only a pallet with a Box resting on top; reject empty pallets or lone boxes')
+    parser.add_argument('--require-green', action='store_true',
+                        help='Accept only a green-colored pallet; detect all pallets but reject non-green pallets')
     parser.add_argument('--recognize-after-goal', action='store_true',
                         help='Pause YOLO; acquire once after the next newly started Nav2 goal succeeds')
     parser.add_argument('--nav-status-topic', default='/navigate_to_pose/_action/status')

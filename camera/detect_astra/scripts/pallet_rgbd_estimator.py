@@ -150,7 +150,7 @@ class RGBDTargetEstimator:
                 raise
         self.depth_failures = 0
         if (self.last_accepted_stamp_ns is not None and
-                stamp_ns-self.last_accepted_stamp_ns > 500_000_000):
+                stamp_ns-self.last_accepted_stamp_ns > 1_200_000_000):
             self.history.clear()
         if self.history and not confirmed(measurement, self.history[-1]):
             previous=self.history[-1]

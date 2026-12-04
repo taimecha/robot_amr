@@ -31,13 +31,13 @@ from pallet_preview import draw_detections
 from pallet_acquisition import AcquisitionSession, valid_target
 from pallet_goal_gate import RecognitionGoalGate
 from pallet_rgbd_health import RGBDHealth
-from pallet_detection_selection import (unique_pallet_indices, PALLET_CLASSES,
-                                        MIN_PALLET_CONFIDENCE)
+from pallet_detection_selection import (evaluate_loaded_pallet_scene, PALLET_CLASSES,
+                                        MIN_PALLET_CONFIDENCE, MIN_BOX_CONFIDENCE)
 
 
 class DetectionNode(Node):
     VERIFY_RGBD_GRACE_S = RGBDHealth.WINDOW_S
-    VERIFY_RGBD_TARGET_TIMEOUT_S = 1.0
+    VERIFY_RGBD_TARGET_TIMEOUT_S = 1.5
 
     def __init__(self, args):
         super().__init__('pallet_detection')
@@ -58,7 +58,14 @@ class DetectionNode(Node):
         self.published_seeds = 0
         self.last_issue = ''
         self.last_issue_log_wall = 0.
+        self.require_cargo = bool(getattr(args, 'require_cargo', False))
+        self.require_green = bool(getattr(args, 'require_green', False))
         self.pallet_candidates = []
+        self.all_detections = []
+        self.scene_evaluation = None
+        self.evaluated_frames = 0
+        self.consecutive_rejected_frames = 0
+        self.rejected_preview_saved = False
         self.rgb_received = 0
         self.rgb_received_wall = None
         self.rgbd_health = RGBDHealth()
@@ -121,8 +128,13 @@ class DetectionNode(Node):
                          model_ms=self.model_ms, seed_pack_ms=self.seed_pack_ms,
                          seed_publish_ms=self.seed_publish_ms, published_seeds=self.published_seeds,
                          last_issue=self.last_issue,
+                         require_cargo=self.require_cargo,
+                         require_green=self.require_green,
                          min_pallet_confidence=MIN_PALLET_CONFIDENCE,
-                         pallet_candidates=list(self.pallet_candidates))
+                         min_box_confidence=MIN_BOX_CONFIDENCE,
+                         pallet_candidates=list(self.pallet_candidates),
+                         all_detections=list(self.all_detections),
+                         scene_evaluation=dict(self.scene_evaluation) if self.scene_evaluation else None)
             state['rgb_tracker_acknowledged'] = self.tracker_ready(ros)
             state['rgb_tracker'] = self.tracking_status
             state['rgbd_health'] = self.rgbd_health.snapshot(
@@ -166,8 +178,8 @@ class DetectionNode(Node):
             and abs(s['started_ros_s']-start) <= 1e-6
             and s['seed_capture_ros_s'] >= start-1e-6
             and s['rgb_capture_ros_s'] >= s['seed_capture_ros_s']
-            and -.05 <= now-s['published_ros_s'] <= .25
-            and -.05 <= now-s['rgb_capture_ros_s'] <= .25)
+            and -.05 <= now-s['published_ros_s'] <= 1.2
+            and -.05 <= now-s['rgb_capture_ros_s'] <= 1.2)
 
     def pause_locked(self):
         if self.inference_enabled:
@@ -242,6 +254,11 @@ class DetectionNode(Node):
         self.inference_attempts = 0
         self.last_issue = ''
         self.pallet_candidates = []
+        self.all_detections = []
+        self.scene_evaluation = None
+        self.evaluated_frames = 0
+        self.consecutive_rejected_frames = 0
+        self.rejected_preview_saved = False
         self.published_seeds = 0
         self.seed_publish_ms = None
         self.rgbd_health.reset()
@@ -455,15 +472,67 @@ class DetectionNode(Node):
         boxes = result.boxes.xyxy.cpu().numpy()
         classes = result.boxes.cls.cpu().numpy()
         confidence = result.boxes.conf.cpu().numpy()
-        indices = unique_pallet_indices(boxes, classes, confidence, result.names)
+        masks_np = result.masks.data.cpu().numpy() if result.masks is not None else None
+        scene = evaluate_loaded_pallet_scene(
+            boxes, classes, confidence, result.names,
+            require_cargo=self.require_cargo,
+            require_green=self.require_green,
+            image_bgr=image, masks=masks_np)
+        indices = scene['eligible_indices']
+        preview_path = None
         with self.lock:
-            self.pallet_candidates = [dict(class_name=result.names[int(cls)],
-                confidence=float(confidence[i]), bbox_xyxy=boxes[i].astype(float).tolist(),
-                eligible=i in indices) for i, cls in enumerate(classes)
-                if result.names[int(cls)].strip().lower() in PALLET_CLASSES
-                and np.isfinite(confidence[i]) and np.isfinite(boxes[i]).all()]
-        detection.status = (f'expected one pallet with confidence >= {MIN_PALLET_CONFIDENCE:.2f}, '
-                            f'found {len(indices)}')
+            self.evaluated_frames += 1
+            if scene['accepted']:
+                self.consecutive_rejected_frames = 0
+            else:
+                self.consecutive_rejected_frames += 1
+            session_id = self.acquisition.session
+            evidence_dir = getattr(self.args, 'measurement_evidence_dir', None)
+            should_save_reject_preview = (
+                (self.require_cargo or self.require_green) and not scene['accepted']
+                and self.consecutive_rejected_frames == 4
+                and not self.rejected_preview_saved
+                and evidence_dir is not None
+            )
+            if should_save_reject_preview:
+                self.rejected_preview_saved = True
+                preview_path = Path(evidence_dir).parent / 'recognition_rejected_preview.jpg'
+            self.pallet_candidates = [
+                dict(class_name=d['class_name'], confidence=d['confidence'],
+                     bbox_xyxy=d['bbox_xyxy'], eligible=d['eligible'],
+                     has_cargo=d.get('has_cargo', False),
+                     is_green=d.get('is_green'),
+                     green_ratio=d.get('green_ratio'))
+                for d in scene['all_detections'] if d['role'] == 'pallet'
+            ]
+            self.all_detections = scene['all_detections']
+            prev_saved = (self.scene_evaluation or {}).get('rejected_preview_path')
+            self.scene_evaluation = dict(
+                session=session_id,
+                accepted=scene['accepted'],
+                require_cargo=scene['require_cargo'],
+                require_green=scene['require_green'],
+                pallet_count=scene['pallet_count'],
+                box_count=scene['box_count'],
+                loaded_pallet_count=scene['loaded_pallet_count'],
+                green_pallet_count=scene['green_pallet_count'],
+                green_loaded_pallet_count=scene['green_loaded_pallet_count'],
+                rejection_code=scene['rejection_code'],
+                rejection_reason=scene['rejection_reason'],
+                evaluated_frames=self.evaluated_frames,
+                consecutive_rejected_frames=self.consecutive_rejected_frames,
+                rejected_preview_path=str(preview_path) if preview_path else prev_saved,
+                all_detections=scene['all_detections'],
+            )
+        if preview_path is not None:
+            try:
+                preview_path.parent.mkdir(parents=True, exist_ok=True)
+                annotated_rej = draw_detections(image, boxes, classes, confidence, result.names)
+                cv2.imwrite(str(preview_path), annotated_rej, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            except OSError:
+                pass
+        detection.status = (scene['rejection_reason'] if not scene['accepted']
+                            else f'expected one pallet with confidence >= {MIN_PALLET_CONFIDENCE:.2f}, found {len(indices)}')
         if len(indices) == 1 and result.masks is not None:
             index = indices[0]
             mask = result.masks.data[index].cpu().numpy().astype(np.uint8)
@@ -500,8 +569,7 @@ class DetectionNode(Node):
             self.get_logger().warn('YOLO chưa có seed pallet hợp lệ: ' + detection.status)
             self.last_issue_log_wall = time.monotonic()
         if self.preview_publisher.get_subscription_count():
-            visible = [i for i, cls in enumerate(classes)
-                       if result.names[int(cls)].strip().lower() not in PALLET_CLASSES or i in indices]
+            visible = sorted(set(scene['pallet_indices']) | set(scene['box_indices']))
             annotated = draw_detections(image, boxes[visible], classes[visible],
                                        confidence[visible], result.names)
             ok, jpeg = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 85])
@@ -529,11 +597,11 @@ def load_model(args):
         net.clear()
         net.opt.num_threads = args.cpu_threads
         net.opt.openmp_blocktime = 0
-        net.opt.use_fp16_packed = False
-        net.opt.use_fp16_storage = False
-        net.opt.use_fp16_arithmetic = False
+        net.opt.use_fp16_packed = True
+        net.opt.use_fp16_storage = True
+        net.opt.use_fp16_arithmetic = True
         if net.load_param(str(param)) != 0 or net.load_model(str(param.with_suffix('.bin'))) != 0:
-            raise ValueError('Could not load FP32 NCNN model')
+            raise ValueError('Could not load FP16 NCNN model')
         # The initial Ultralytics warmup used its default NCNN network, which
         # was just replaced above. Warm the configured FP32 network before
         # reporting ready, while the real workflow is still paused at A/Nav2.
@@ -556,7 +624,7 @@ def main():
     args = parse_args('detector')
     # Prefer current camera/measurement callbacks when inference saturates CPU.
     # This affects only the detector process, not the RGB-D tracker.
-    os.nice(5)
+    os.nice(2)
     cv2.setNumThreads(1)
     model = load_model(args)
     print('YOLO model ready; waiting for a fresh recognition request.' if args.start_paused

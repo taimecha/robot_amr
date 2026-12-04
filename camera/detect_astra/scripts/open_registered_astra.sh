@@ -42,8 +42,10 @@ fi
 exec ros2 launch astra_camera astra_pro.launch.xml \
   depth_registration:=true \
   enable_color:=true \
+  color_fps:="${ASTRA_COLOR_FPS:-15}" \
   enable_ir:=false \
   use_uvc_camera:=true \
+  tf_publish_rate:=0.0 \
   enable_point_cloud:="${ASTRA_POINT_CLOUD:-true}" \
   enable_colored_point_cloud:=false \
   color_info_url:="file://$rgb_calibration_file"

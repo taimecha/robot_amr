@@ -70,7 +70,7 @@ class PalletRGBTracker:
                 'lost RGB support', 'front legs do not share',
                 'front-leg RGB appearance lost', 'RGB optical flow unavailable',
                 'RGB reverse optical flow unavailable', 'RGB pallet transform unavailable'))
-            recent = self.active and 0 < stamp_ns-self.stamp_ns <= 500_000_000
+            recent = self.active and 0 < stamp_ns-self.stamp_ns <= 1_200_000_000
             if not retryable or not recent:
                 self.reset()
             raise
@@ -79,8 +79,8 @@ class PalletRGBTracker:
         if not self.active:
             raise ValueError('no YOLO seed; enable recognition to acquire a pallet')
         dt = (stamp_ns - self.stamp_ns) / 1e9
-        if not 0 < dt <= .5:
-            raise ValueError('RGB tracking gap exceeded 500 ms or timestamp went backwards')
+        if not 0 < dt <= 1.2:
+            raise ValueError('RGB tracking gap exceeded 1200 ms or timestamp went backwards')
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         try:
             transform, prior, after, labels, inliers = self._flow_transform(

@@ -82,7 +82,7 @@ def start_recognition(node, wait_timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('recognize', 'pause', 'resume'))
+    parser.add_argument('action', choices=('recognize', 'pause', 'resume', 'pause-yolo'))
     parser.add_argument('--wait-timeout', type=float, default=3.)
     args = parser.parse_args()
     if not math.isfinite(args.wait_timeout) or args.wait_timeout <= 0:
@@ -93,6 +93,9 @@ def main():
         if args.action == 'recognize':
             request(node, '/pallet/r3/pause_target_tracking', False, args.wait_timeout)
             print(start_recognition(node, args.wait_timeout), flush=True)
+        elif args.action == 'pause-yolo':
+            print(request(node, '/pallet/set_enabled', False, args.wait_timeout), flush=True)
+            print(request(node, '/pallet/r3/pause_target_tracking', True, args.wait_timeout), flush=True)
         else:
             print(request(node, '/pallet/r3/pause_target_tracking',
                           args.action == 'pause', args.wait_timeout), flush=True)

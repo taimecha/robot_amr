@@ -149,6 +149,84 @@ def rgbd_qualified(status, samples, now_ros):
             and samples[-1]['stamp']-samples[0]['stamp'] <= 4.0)
 
 
+def recognition_rejected(status, elapsed_s, min_frames=5, min_seconds=4.0):
+    """Return scene_evaluation dict when cargo-required recognition consistently rejects."""
+    if not isinstance(status, dict) or not (status.get('require_cargo') or status.get('require_green')):
+        return None
+    if status.get('phase') != 'ACQUIRING' or status.get('enabled') is not True:
+        return None
+    if status.get('detections', 0) > 0:
+        return None
+    scene = status.get('scene_evaluation')
+    if not isinstance(scene, dict) or scene.get('accepted') is not False:
+        return None
+    if scene.get('session') != status.get('session'):
+        return None
+    if scene.get('consecutive_rejected_frames', 0) < min_frames or elapsed_s < min_seconds:
+        return None
+    return scene
+
+
+def format_recognition_rejection_report(status, scene, elapsed_s, report_path):
+    raw_dets = scene.get('all_detections') or status.get('all_detections') or []
+    detections = [d for d in raw_dets if d.get('qualified', True)]
+    lines = [
+        '=' * 68,
+        'KẾT QUẢ NHẬN DIỆN TẠI A: TỪ CHỐI LẤY HÀNG (KHÔNG PHẢI PALLET CÓ HÀNG)',
+        '=' * 68,
+        f'- Lý do từ chối      : {scene.get("rejection_reason") or "Không phát hiện pallet có hàng"}',
+        f'- Mã từ chối         : {scene.get("rejection_code") or "NO_LOADED_PALLET"}',
+        f'- Kiểm tra YOLO      : {scene.get("consecutive_rejected_frames", 0)} khung liên tiếp ({elapsed_s:.1f} s) | pallet={scene.get("pallet_count", 0)}, Box={scene.get("box_count", 0)}, pallet có hàng={scene.get("loaded_pallet_count", 0)}',
+    ]
+    if detections:
+        lines.append('- Vật thể nhận diện  :')
+        for idx, det in enumerate(detections, 1):
+            bbox = [round(float(v), 1) for v in det.get('bbox_xyxy', ())]
+            extra = ''
+            if det.get('role') == 'pallet':
+                cargo_str = 'CÓ' if det.get('has_cargo') else 'KHÔNG'
+                color_txt = ''
+                if det.get('green_ratio') is not None:
+                    c_lbl = 'XANH LÁ' if det.get('is_green') else 'KHÔNG PHẢI XANH LÁ'
+                    color_txt = f' | Màu: {c_lbl} ({det["green_ratio"]*100:.0f}%)'
+                extra = f' | Có Box trên pallet: {cargo_str}{color_txt}'
+            lines.append(
+                f'    {idx}. {det.get("class_name")} — độ tin cậy {det.get("confidence", 0.)*100:.1f}% | bbox={bbox}{extra}'
+            )
+    else:
+        lines.append('- Vật thể nhận diện  : Không phát hiện vật thể nào đạt ngưỡng YOLO.')
+    lines.append('- Hành động của xe   : ĐỨNG YÊN TẠI A (0 lệnh bánh xe, 0 lệnh nâng càng).')
+    if scene.get('rejected_preview_path'):
+        lines.append(f'- Ảnh nhận diện YOLO : {scene["rejected_preview_path"]}')
+    lines.append(f'- Tệp báo cáo JSON   : {report_path}')
+    lines.append('=' * 68)
+    return '\n'.join(lines)
+
+
+def emit_recognition_rejection(status, scene, elapsed_s, output_dir):
+    report_path = output_dir.parent / 'recognition_rejection.json'
+    payload = dict(
+        status='RECOGNITION_REJECTED',
+        rejection_code=scene.get('rejection_code') or 'NO_LOADED_PALLET',
+        reason=scene.get('rejection_reason') or 'Không phát hiện pallet có hàng',
+        require_cargo=True,
+        elapsed_s=round(float(elapsed_s), 2),
+        session=status.get('session'),
+        evaluated_frames=scene.get('evaluated_frames', 0),
+        consecutive_rejected_frames=scene.get('consecutive_rejected_frames', 0),
+        pallet_count=scene.get('pallet_count', 0),
+        box_count=scene.get('box_count', 0),
+        loaded_pallet_count=scene.get('loaded_pallet_count', 0),
+        all_detections=scene.get('all_detections') or status.get('all_detections') or [],
+        rejected_preview_path=scene.get('rejected_preview_path'),
+        robot_commands=0,
+    )
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + '\n')
+    print(format_recognition_rejection_report(status, scene, elapsed_s, report_path), flush=True)
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
 def reacquire_needed(status):
     """A lost pre-plan RGB-D track needs a new YOLO seed, never a cached pose."""
     return (status.get('phase') == 'CALIBRATION_REQUIRED'
@@ -448,6 +526,10 @@ class Capture(Node):
         now = self.get_clock().now().nanoseconds * 1e-9
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         if s.get('enabled') is False and not msg.valid:
+            msg_status = (msg.status or '').strip()
+            if msg_status.startswith(('Waiting for synchronized RGB / Depth', 'SYNC_WAIT:')):
+                self.reject_capture('transient RGB-D frame gap after YOLO paused')
+                return
             self.samples.clear()
             self.pending_targets.clear()
             self.reject_capture('RGB-D became invalid after YOLO paused')
@@ -540,12 +622,17 @@ def main():
     deadline = time.monotonic()+args.timeout if args.timeout else float('inf')
     started_wall = time.monotonic()
     last_progress_log = started_wall
+    last_check_wall = 0.
     last_attempt = 0.
     last_error = ''
     try:
         while rclpy.ok() and time.monotonic() < deadline:
-            rclpy.spin_once(node, timeout_sec=.05)
+            rclpy.spin_once(node, timeout_sec=.02)
             wall = time.monotonic()
+            if wall - last_check_wall < .05:
+                time.sleep(.005)
+                continue
+            last_check_wall = wall
             now_ros = node.get_clock().now().nanoseconds*1e-9
             issue = perception_stall(node.status, now_ros, wall-node.status_wall, wall-started_wall)
             if issue:
@@ -565,6 +652,12 @@ def main():
                     capture=node.capture_diagnostics(),
                     robot_commands=0), ensure_ascii=False), flush=True)
                 last_progress_log = wall
+            if (not node.samples and wall - node.status_wall <= .5):
+                rejected_scene = recognition_rejected(node.status or {}, wall - started_wall)
+                if rejected_scene is not None:
+                    emit_recognition_rejection(node.status or {}, rejected_scene,
+                                               wall - started_wall, args.output)
+                    return 6
             # Allow brief tracking interruptions to recover. A lost seed with
             # no new valid measurement for two seconds starts a new session.
             if (time.monotonic()-node.status_wall <= .5
@@ -653,8 +746,18 @@ def main():
                 heading_deg=round(report['entry_heading_deg'], 2),
                 heading_source=report['heading_source'],
                 heading_depth_x_slope=report['heading_depth_x_slope'],
+                cargo_verified=bool((node.status or {}).get('require_cargo')),
+                detected_objects=(node.status or {}).get('all_detections', []),
                 robot_commands=0), indent=2, ensure_ascii=False))
             return 0
+        status_now = node.status or {}
+        scene_now = status_now.get('scene_evaluation') or {}
+        if (not node.samples and (status_now.get('require_cargo') or status_now.get('require_green'))
+                and scene_now.get('accepted') is False
+                and scene_now.get('evaluated_frames', 0) >= 3):
+            emit_recognition_rejection(status_now, scene_now,
+                                       time.monotonic() - started_wall, args.output)
+            return 6
         print(json.dumps(dict(status='BLOCKED', reason='No fresh, stable post-YOLO RGB-D + stationary odom plan',
                               samples=len(node.samples), last_status=node.status,
                               capture=node.capture_diagnostics(),
