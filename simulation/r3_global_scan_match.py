@@ -79,6 +79,47 @@ class GlobalScanMatcher:
         pose = self._grid_pose(pose_xyyaw)
         return self._record(pose, self._scores([pose], points, interior)[0])
 
+    def _score_only(self, candidates, endpoints, interior):
+        """Fast objective evaluation: skip non-free base cells and full-row medians."""
+        poses_all = np.asarray(candidates, dtype=float)
+        n = len(poses_all)
+        result = np.full(n, -1., dtype=float)
+        bx = np.floor(poses_all[:, 0]/self.resolution).astype(int)
+        by = np.floor(poses_all[:, 1]/self.resolution).astype(int)
+        good = (bx >= 0) & (bx < self.width) & (by >= 0) & (by < self.height)
+        good[good] &= self.free[by[good], bx[good]]
+        valid_idx = np.flatnonzero(good)
+        if not len(valid_idx):
+            return result
+        ep_x = endpoints[:, 0]
+        ep_y = endpoints[:, 1]
+        in_x = interior[:, 0]
+        in_y = interior[:, 1]
+        wall_or_unk = self.wall | (self.grid < 0)
+        inv_res = 1.0 / self.resolution
+        for start in range(0, len(valid_idx), 4096):
+            batch_idx = valid_idx[start:start+4096]
+            poses = poses_all[batch_idx]
+            c = np.cos(poses[:, 2, None])
+            s = np.sin(poses[:, 2, None])
+            px = poses[:, 0, None]
+            py = poses[:, 1, None]
+
+            ix = np.floor((px + c*ep_x - s*ep_y)*inv_res).astype(int)
+            iy = np.floor((py + s*ep_x + c*ep_y)*inv_res).astype(int)
+            inside = (ix >= 0) & (ix < self.width) & (iy >= 0) & (iy < self.height)
+            distances = np.full(ix.shape, .5)
+            distances[inside] = self.distance[iy[inside], ix[inside]]
+            likelihood = np.exp(-50.0*(distances*distances)).mean(axis=1)
+
+            ix = np.floor((px + c*in_x - s*in_y)*inv_res).astype(int)
+            iy = np.floor((py + s*in_x + c*in_y)*inv_res).astype(int)
+            inside = (ix >= 0) & (ix < self.width) & (iy >= 0) & (iy < self.height)
+            blocked = np.ones(ix.shape, dtype=bool)
+            blocked[inside] = wall_or_unk[iy[inside], ix[inside]]
+            result[batch_idx] = likelihood - .3*blocked.mean(axis=1)
+        return result
+
     def _scores(self, candidates, endpoints, interior):
         """Array batches cap temporary storage independently of map size."""
         answers = []
@@ -164,15 +205,15 @@ class GlobalScanMatcher:
         if len(positions) > 6_000:
             report['reason'] = 'map exceeds bounded global search budget'
             return report
-        candidates, metrics = [], []
+        candidates, score_vals = [], []
         for yaw in np.deg2rad(np.arange(-180, 180, 5)):
             poses = np.column_stack((positions, np.full(len(positions), yaw)))
-            scores = self._scores(poses, train, interior)
-            top = np.argsort(scores[:, 0])[-15:]
-            candidates.extend(poses[top]); metrics.extend(scores[top])
-        candidates, metrics = np.asarray(candidates), np.asarray(metrics)
+            scores = self._score_only(poses, train, interior)
+            top = np.argsort(scores)[-15:]
+            candidates.extend(poses[top]); score_vals.extend(scores[top])
+        candidates, score_vals = np.asarray(candidates), np.asarray(score_vals)
         seeds = []
-        for index in np.argsort(metrics[:, 0])[::-1]:
+        for index in np.argsort(score_vals)[::-1]:
             pose = candidates[index]
             if all(self._different(pose, previous) for previous in seeds):
                 seeds.append(pose)
@@ -181,12 +222,14 @@ class GlobalScanMatcher:
         delta = np.meshgrid(np.arange(-.20, .201, .025), np.arange(-.20, .201, .025),
                             np.deg2rad(np.arange(-5., 5.01, .5)), indexing='ij')
         offsets = np.column_stack([part.ravel() for part in delta])
-        refined = []
+        refined_poses = []
         for seed in seeds:
             poses = offsets+seed
-            scores = self._scores(poses, train, interior)
-            best = int(np.argmax(scores[:, 0]))
-            refined.append((poses[best], scores[best]))
+            scores = self._score_only(poses, train, interior)
+            best = int(np.argmax(scores))
+            refined_poses.append(poses[best])
+        refined_metrics = self._scores(refined_poses, train, interior) if refined_poses else []
+        refined = list(zip(refined_poses, refined_metrics))
         refined.sort(key=lambda value: -value[1][0])
         distinct = []
         for pose, score in refined:

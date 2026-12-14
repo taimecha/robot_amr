@@ -35,7 +35,8 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from r3_core import wrap,compose,inverse
 from r3_amcl_bridge import GlobalParticleGate
-from r3_scan_map_check import ScanMapCheck,LIVE_SCAN_MAX_SAMPLES,validate_recognition_scan_match
+from r3_scan_map_check import (
+    ScanMapCheck,LIVE_SCAN_MAX_SAMPLES,validate_navigation_scan_match,validate_recognition_scan_match)
 from r3_stationary_localization import StationaryEvidence
 from r3_amcl_observation_pair import validate_pair_evidence
 from r3_amcl_quality import validate_runtime_particles
@@ -259,6 +260,10 @@ class RecognitionGoal(Node):
         self.a_scan_window_last=None
         self.a_scan_window_count=0
         self.a_scan_quality_reason='waiting for continuous strict A scan/map evidence'
+        self.nav_scan_window_start=None
+        self.nav_scan_window_last=None
+        self.nav_scan_window_count=0
+        self.nav_scan_quality_reason='waiting for continuous navigation scan/map evidence'
         self._spin_executor=None
         self.navigation_data_waits=[]
         self.navigation_action_active=False
@@ -773,7 +778,38 @@ class RecognitionGoal(Node):
         self.a_scan_window_count=0
         self.a_scan_quality_reason=reason
 
+    def _reset_nav_scan_quality(self,reason):
+        self.nav_scan_window_start=None
+        self.nav_scan_window_last=None
+        self.nav_scan_window_count=0
+        self.nav_scan_quality_reason=reason
+
+    def _observe_nav_scan_quality(self,stamp,fit):
+        previous=self.nav_scan_window_last
+        if previous is not None and stamp==previous:
+            return
+        if previous is not None and (stamp<previous or stamp-previous>.5):
+            self._reset_nav_scan_quality('navigation scan sequence had a gap/clock change')
+        self.nav_scan_window_last=stamp
+        try:
+            if not fit.get('ready',False):
+                raise ValueError('scan/map tracking gate rejected the scan')
+            if getattr(self,'continuous_localization',False):
+                validate_navigation_scan_match(fit)
+            else:
+                validate_a_scan_match(fit,teaching=True)
+        except ValueError as exc:
+            self.nav_scan_window_start=None
+            self.nav_scan_window_count=0
+            self.nav_scan_quality_reason=str(exc)
+            return
+        if self.nav_scan_window_start is None:
+            self.nav_scan_window_start=stamp
+        self.nav_scan_window_count+=1
+        self.nav_scan_quality_reason='navigation scan/map agreement maintained on distinct live scans'
+
     def _observe_a_scan_quality(self,stamp,fit):
+        self._observe_nav_scan_quality(stamp,fit)
         previous=self.a_scan_window_last
         if previous is not None and stamp==previous:
             return
@@ -808,8 +844,27 @@ class RecognitionGoal(Node):
             return 0.
         return max(0.,last-self.a_scan_window_start)
 
+    def nav_scan_quality_duration(self):
+        if not self.stationary_mode:
+            return None
+        if self.stationary_evidence.fault:
+            self._reset_nav_scan_quality(self.stationary_evidence.fault)
+            return 0.
+        last=self.nav_scan_window_last
+        if last is None or not -.05<=self.now()-last<=.5:
+            self._reset_nav_scan_quality('navigation scan sequence is missing/stale')
+            return 0.
+        if self.nav_scan_window_start is None or self.nav_scan_window_count<3:
+            return 0.
+        return max(0.,last-self.nav_scan_window_start)
+
     def a_scan_quality_ready(self):
         return not self.stationary_mode or self.a_scan_quality_duration()>=self.required_quality_hold_s()-1e-9
+
+    def nav_scan_quality_ready(self):
+        if not getattr(self,'continuous_localization',False):
+            return self.a_scan_quality_ready()
+        return not self.stationary_mode or self.nav_scan_quality_duration()>=self.required_quality_hold_s()-1e-9
 
     def required_quality_hold_s(self):
         # Navigation already requires the bridge's independent one-second
@@ -907,7 +962,7 @@ class RecognitionGoal(Node):
             raise ValueError(self.map_match['reason'])
         return pose
 
-    def wait_pose(self,timeout,require_still=True):
+    def wait_pose(self,timeout,require_still=True,*,require_a_scan_fit=True):
         deadline=time.monotonic()+timeout
         self.last_stationary_candidate=None
         hold_s=self.required_quality_hold_s()
@@ -916,6 +971,7 @@ class RecognitionGoal(Node):
         failures=Counter()
         longest_good_s=0.
         last_failure=None
+        teaching=not getattr(self,'continuous_localization',False)
         while rclpy.ok() and time.monotonic()<deadline:
             self.spin_once()
             try:
@@ -923,17 +979,21 @@ class RecognitionGoal(Node):
                 if require_still:
                     self.last_stationary_candidate=dict(pose_xyyaw=list(pose),
                         captured_ros_s=self.now(),scan_map_match=copy.deepcopy(self.map_match))
-                    validate_a_scan_match(self.map_match,
-                        teaching=not getattr(self,'continuous_localization',False))
+                    if require_a_scan_fit or teaching:
+                        validate_a_scan_match(self.map_match,teaching=teaching)
+                    else:
+                        validate_navigation_scan_match(self.map_match)
                     recent=self.recent_a_poses()
                     self.a_quality=validate_a_localization(self.amcl.pose.covariance,
-                        self.particle_gate.metrics,recent,pose,
-                        teaching=not getattr(self,'continuous_localization',False))
+                        self.particle_gate.metrics,recent,pose,teaching=teaching)
                     if stable_since is None:
                         stable_since=time.monotonic()
                     longest_good_s=max(longest_good_s,time.monotonic()-stable_since)
-                    if not self.a_scan_quality_ready():
-                        issue=f'waiting for strict A scan/map agreement on every distinct scan for {hold_s:g} seconds'
+                    scan_ready=(self.a_scan_quality_ready() if (require_a_scan_fit or teaching)
+                                else self.nav_scan_quality_ready())
+                    if not scan_ready:
+                        label='strict A' if (require_a_scan_fit or teaching) else 'navigation'
+                        issue=f'waiting for {label} scan/map agreement on every distinct scan for {hold_s:g} seconds'
                         continue
                     if time.monotonic()-stable_since<hold_s:
                         issue=f'waiting for A quality to remain valid for {hold_s:g} seconds'
@@ -1177,12 +1237,12 @@ class RecognitionGoal(Node):
         value=json.loads(goal_path.read_text())
         goal=validate_goal(value,selected_map)
         self.requested_A_pose=goal
-        self.wait_pose(30.)
+        self.wait_pose(30.,require_a_scan_fit=recognize_here)
         if recognize_here:
             # This explicit operator-selected mode uses the current measured
             # recognition place. It never claims that the saved A was reached,
             # never replaces its pose, and needs no Nav2 action server.
-            pose=self.wait_pose(10.)
+            pose=self.wait_pose(10.,require_a_scan_fit=True)
             xy,yaw=pose_error(pose,goal)
             try:
                 validate_arrival(pose,goal)
@@ -1206,7 +1266,7 @@ class RecognitionGoal(Node):
             raise RuntimeError('NavigateToPose action server is unavailable')
         # Server discovery may have taken time; refresh the stationary pose
         # instead of trusting the readiness observation from before discovery.
-        start_pose=self.wait_pose(10.)
+        start_pose=self.wait_pose(10.,require_a_scan_fit=False)
         if check_only:
             return dict(status='READY_FOR_NAVIGATION',check_only=True,
                 arrival_limits=dict(position_m=ARRIVAL_XY_TOLERANCE_M,
@@ -1220,10 +1280,17 @@ class RecognitionGoal(Node):
         # proceed using its measured pose. Sending a redundant goal would not
         # improve that pose and must not manufacture another AMCL update.
         try:
-            start_xy,start_yaw=validate_arrival(start_pose,goal)
+            validate_arrival(start_pose,goal)
+            already_within_a=True
         except RuntimeError:
-            pass
-        else:
+            already_within_a=False
+        if already_within_a:
+            start_pose=self.wait_pose(10.,require_a_scan_fit=True)
+            try:
+                start_xy,start_yaw=validate_arrival(start_pose,goal)
+            except RuntimeError:
+                already_within_a=False
+        if already_within_a:
             return dict(status='AT_NEW_A',already_at_A=True,
                 navigation_goal_attempted=False,direct_velocity_commands_from_this_process=0,
                 robot_commands_from_this_process=0,goal_id=value['goal_id'],goal=str(goal_path),
@@ -1239,7 +1306,7 @@ class RecognitionGoal(Node):
             check_navigation_command_owners(self,navigation=True)
             self.open_navigation_relay(self.on_a_safe_velocity)
             self.wait_check(self.check_navigation_relay,5.)
-            start_pose=self.wait_pose(10.)
+            start_pose=self.wait_pose(10.,require_a_scan_fit=False)
         if getattr(self,'continuous_localization',False):
             self.navigation_run_id=self.stationary_status['run_id']
             self.navigation_map_signature=self.map_signature

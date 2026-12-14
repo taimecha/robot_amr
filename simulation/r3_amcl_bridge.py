@@ -433,10 +433,12 @@ class AmclTrialBridge(Node):
         self.odom_pub = (None if self.external_control_odom else
                          self.create_publisher(Odometry, '/pallet/r3/localized_odom', 10))
         self.initial_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
-        self.create_subscription(Odometry, '/odom', self.on_odom, qos_profile_sensor_data)
+        odom_qos = QoSProfile(depth=60, reliability=ReliabilityPolicy.BEST_EFFORT)
+        scan_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Odometry, '/odom', self.on_odom, odom_qos)
         self.amcl_subscription=self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.on_amcl, reliable)
         self.cloud_subscription=self.create_subscription(ParticleCloud, '/particle_cloud', self.on_particles, qos_profile_sensor_data)
-        self.create_subscription(LaserScan, '/scan_filtered', self.on_scan, qos_profile_sensor_data)
+        self.create_subscription(LaserScan, '/scan_filtered', self.on_scan, scan_qos)
         self.create_subscription(OccupancyGrid, '/map', self.on_map, reliable)
         self.create_service(Trigger, '/pallet/r3/localization/enable_trial', self.enable_trial)
         self.create_service(Trigger, '/pallet/r3/localization/enable_delivery_navigation',

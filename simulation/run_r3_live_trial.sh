@@ -100,7 +100,7 @@ if [[ $nav_to_a -eq 1 || $recognize_here -eq 1 || $save_a -eq 1 || $teach_delive
   localization=amcl
 fi
 shared_navigation=0
-if [[ $nav_to_a -eq 1 && $deliver_after_pickup -eq 1 ]]; then
+if [[ ( $nav_to_a -eq 1 || $recognize_here -eq 1 ) && $deliver_after_pickup -eq 1 ]]; then
   shared_navigation=1
 fi
 if [[ $localization == amcl && ${#initial_pose_args[@]} -eq 0 && $use_rviz -eq 0 ]]; then
@@ -224,7 +224,7 @@ start_perception() {
     return 0
   fi
   echo 'Nạp model YOLO ở chế độ tạm dừng trước khi bắt đầu nhận diện.'
-  local out_dir="${cycle_dir:-$run_dir}"
+  local out_dir="$run_dir"
   local perception_extra=()
   [[ ${require_cargo:-1} -eq 0 ]] || perception_extra+=(--require-cargo)
   [[ ${require_green:-1} -eq 0 ]] || perception_extra+=(--require-green)
@@ -232,9 +232,21 @@ start_perception() {
     --model camera/detect_astra/data/runtime_models/best_v3_ncnn_model \
     --measurement-bias-yaml camera/detect_astra/config/calibration/pallet_target_bias_robot_2026_11_11.yaml \
     --measurement-evidence-dir "$out_dir/camera_evidence" \
-    --heading-floor-reference --start-paused --max-fps 2 --track-max-fps 8 \
-    --preview-fps 2 --cpu-threads 1 "${perception_extra[@]}" >>"$out_dir/perception.log" 2>&1 &
+    --heading-floor-reference --start-paused --max-fps 3 --track-max-fps 8 \
+    --preview-fps 2 --cpu-threads 2 "${perception_extra[@]}" >>"$out_dir/perception.log" 2>&1 &
   perception_pid=$!
+}
+
+wait_perception_ready() {
+  [[ -n "${perception_pid:-}" ]] && kill -0 "$perception_pid" 2>/dev/null || return 0
+  local log_file="$run_dir/perception.log"
+  for _ in {1..200}; do
+    if grep -q 'YOLO model ready' "$log_file" 2>/dev/null; then
+      return 0
+    fi
+    kill -0 "$perception_pid" 2>/dev/null || return 0
+    sleep .1
+  done
 }
 
 start_camera_obstacles() {
@@ -253,14 +265,14 @@ start_camera_obstacles() {
 
 wait_navigation_active() {
   local log_file=$1
-  python3 9>&- simulation/r3_wait_localization_active.py --timeout 60 \
+  python3 9>&- simulation/r3_wait_localization_active.py --timeout 60 --poll-period 0.10 \
     --nodes "${navigation_nodes[@]}" \
     --startup-log "$log_file" \
     2>&1 | tee 9>&- -a "$run_dir/navigation_activation.log"
 }
 
 navigation_transition() {
-  python3 9>&- simulation/r3_wait_localization_active.py --timeout 20 \
+  python3 9>&- simulation/r3_wait_localization_active.py --timeout 20 --poll-period 0.05 \
     --nodes "${navigation_nodes[@]}" --navigation-transition "$1" \
     2>&1 | tee 9>&- -a "$run_dir/navigation_activation.log"
 }
@@ -323,7 +335,7 @@ deliver_pallet() {
   python3 9>&- simulation/r3_delivery_mission.py navigate "${delivery_args[@]}" \
     --handoff-output "$out_dir/delivery_handoff.json" --output "$out_dir/delivery_arrival.json"
   if [[ ${auto_mode:-0} -eq 1 && $shared_navigation -eq 1 ]] && kill -0 "$navigation_pid" 2>/dev/null && navigation_transition pause; then
-    echo 'Đã tạm ngưng Nav2 tại D, giữ phiên sẵn sàng cho chu trình tiếp theo.'
+    echo 'Đã giữ Nav2 chạy nền liên tục tại D, sẵn sàng ngay cho chu trình tiếp theo.'
   else
     stop_owned "$navigation_pid"
     navigation_pid=''
@@ -367,7 +379,7 @@ start_safety_monitor() {
     setsid 9>&- ros2 launch camera/detect_astra/launch/r3_safety.launch.py \
       plan:="$plan" diagnostics_dir:="$out_dir" >"$out_dir/safety.log" 2>&1 &
     safety_pid=$!
-    for _ in {1..100}; do
+    for _ in {1..150}; do
       if grep -q 'Managed nodes are active' "$out_dir/safety.log" 2>/dev/null; then
         kill -0 "$safety_pid" 2>/dev/null && return 0
         break
@@ -386,8 +398,9 @@ start_safety_monitor() {
 
 ensure_control_odom_healthy() {
   local diag_dir=$1
+  local force_restart=${2:-0}
   local diag_file="$diag_dir/control_odom_status.jsonl"
-  local needs_restart=0
+  local needs_restart=$force_restart
   if [[ -z "${control_odom_pid:-}" ]] || ! kill -0 "$control_odom_pid" 2>/dev/null; then
     needs_restart=1
   elif [[ -s "$diag_file" ]]; then
@@ -397,19 +410,27 @@ lines = [l for l in open(sys.argv[1]) if l.strip()]
 if not lines:
     sys.exit(1)
 last = json.loads(lines[-1])
-sys.exit(0 if last.get("integrity_fault") else 1)
+sys.exit(0 if (last.get("integrity_fault") or last.get("ready") is False) else 1)
 PY
     then
       needs_restart=1
     fi
   fi
   if [[ $needs_restart -eq 1 ]]; then
-    echo "Odom điều khiển bị ngắt quãng lúc đứng yên tại A; khởi động lại r3_control_odom trước khi chạy A→C→B..."
+    echo "Khôi phục r3_control_odom sạch tại A..."
     stop_owned "${control_odom_pid:-}"
     control_odom_pid=
+    if [[ ! -f "$plan" && "$localization" == amcl ]]; then
+      python3 9>&- simulation/r3_reset_cycle.py --timeout 15 >/dev/null 2>&1 || true
+    fi
     : >"$diag_file"
-    setsid 9>&- python3 simulation/r3_control_odom.py --map "$map_file"       --diagnostics "$diag_file" >"$diag_dir/control_odom.log" 2>&1 &
+    setsid 9>&- python3 simulation/r3_control_odom.py --map "$map_file" --diagnostics "$diag_file" >"$diag_dir/control_odom.log" 2>&1 &
     control_odom_pid=$!
+    if [[ ! -f "$plan" && "$localization" == amcl ]]; then
+      python3 9>&- simulation/r3_enable_trial.py --map "$map_file" \
+        --output "$diag_dir/localization_at_A_recovered.json" --timeout 20 \
+        >"$diag_dir/localization_at_A_recovered.log" 2>&1 || true
+    fi
     for _ in {1..50}; do
       kill -0 "$control_odom_pid" 2>/dev/null || {
         echo "Tiến trình odom điều khiển không khởi động lại được; xem $diag_dir/control_odom.log" >&2
@@ -424,7 +445,7 @@ last = json.loads(lines[-1])
 sys.exit(0 if (last.get("ready") is True and not last.get("integrity_fault")) else 1)
 PY
       then
-        echo "Đã khôi phục r3_control_odom sạch trước khi xuất phát."
+        echo "Đã khôi phục r3_control_odom sạch."
         return 0
       fi
       sleep .1
@@ -452,6 +473,8 @@ run_repeat_cycle() {
   # Keep RGB-D camera_obstacles running continuously across cycles so Nav2
   # costmaps and RViz always observe 3D obstacles without interruption.
   start_camera_obstacles
+  # Pre-warm YOLO/NCNN in paused mode while Nav2 drives from D back to A.
+  start_perception
 
   python3 9>&- simulation/r3_reset_cycle.py --timeout 20 || return $?
 
@@ -479,7 +502,7 @@ run_repeat_cycle() {
   fi
 
   if navigation_transition pause; then
-    echo 'Đã tạm ngưng Nav2 để lấy pallet, giữ phiên cho chặng D.'
+    echo 'Giữ Nav2 chạy nền cô lập (/pallet/r3/delivery/*), sẵn sàng ngay cho chặng D.'
   else
     shared_navigation=0
     stop_owned "$navigation_pid"
@@ -499,10 +522,6 @@ run_repeat_cycle() {
   local loc_rc=${PIPESTATUS[0]}
   [[ $loc_rc -eq 0 ]] || return "$loc_rc"
 
-  # Start YOLO warmup AFTER trial localization handoff completes so PyTorch/NCNN
-  # import cannot starve stationary LiDAR/AMCL callbacks during handoff.
-  start_perception
-
   local home_args=(--execute --telemetry "$cycle_dir/lift_home_telemetry.jsonl")
   [[ $retry_home -eq 0 ]] || home_args+=(--retry-home)
   python3 9>&- simulation/r3_lift_control.py home "${home_args[@]}" 2>&1 | tee 9>&- "$cycle_dir/lift_home.log"
@@ -515,9 +534,11 @@ run_repeat_cycle() {
   local prepare_rc=4
   while true; do
     kill -0 "$bringup_pid" 2>/dev/null || { echo 'Bringup đã dừng; xem bringup.log' >&2; return 1; }
+    ensure_control_odom_healthy "$cycle_dir" || return $?
     prepare_rc=4
     if kill -0 "$perception_pid" 2>/dev/null \
         && python3 9>&- simulation/r3_perception_switch.py recognize --wait-timeout 20; then
+      ensure_control_odom_healthy "$cycle_dir" || return $?
       if python3 9>&- simulation/r3_live_prepare.py --output "$cycle_dir/plan" --timeout 30 --localization "$localization"; then
         break
       else
@@ -527,6 +548,8 @@ run_repeat_cycle() {
     if [[ $prepare_rc -eq 3 ]]; then
       echo 'RGB-D mất dấu trước khi khóa đích; bắt đầu phiên YOLO mới, xe vẫn đứng yên.'
       sleep .2
+    elif [[ $prepare_rc -eq 7 ]]; then
+      ensure_control_odom_healthy "$cycle_dir" 1 || return $?
     elif [[ $prepare_rc -eq 6 ]]; then
       python3 9>&- simulation/r3_perception_switch.py pause-yolo --wait-timeout 10 >/dev/null 2>&1 || true
       if [[ ${auto_mode:-0} -eq 1 && -t 0 ]]; then
@@ -561,6 +584,7 @@ run_repeat_cycle() {
       stop_owned "$perception_pid"
       perception_pid=''
       start_perception
+      wait_perception_ready
     else
       return "$prepare_rc"
     fi
@@ -595,8 +619,10 @@ run_repeat_cycle() {
   safety_pid=''
   stop_owned "$control_odom_pid"
   control_odom_pid=''
-  stop_owned "$perception_pid"
-  perception_pid=''
+  if [[ ${auto_mode:-0} -eq 0 ]]; then
+    stop_owned "$perception_pid"
+    perception_pid=''
+  fi
   deliver_pallet "$cycle_dir/trial/mission_result.json" || return $?
   cycle_end_wall=$(date +%s.%N)
   render_cycle_outputs
@@ -742,6 +768,9 @@ echo 'Mở phần cứng, odom và LiDAR dừng vật cản...'
 setsid 9>&- ros2 launch camera/detect_astra/launch/r3_real_bringup.launch.py \
   >"$run_dir/bringup.log" 2>&1 &
 bringup_pid=$!
+if [[ $localization_only -eq 0 && $teach_delivery -eq 0 && $save_a -eq 0 && $nav_check_only -eq 0 && -z $resume_run ]]; then
+  start_perception
+fi
 if [[ $localization == amcl ]]; then
   echo "Mở AMCL định vị LiDAR với bản đồ: $map_file"
   localization_active=0
@@ -792,9 +821,8 @@ if [[ $localization == amcl ]]; then
     global_initializer_pid=''
     global_args=(--global-seed-ready)
   fi
-  if [[ $nav_to_a -eq 1 || $teach_delivery -eq 1 ]]; then
-    # Configure and activate Nav2 before the single parked AMCL refresh. Its
-    # startup load must not interrupt the localization evidence being taught.
+  if [[ $nav_to_a -eq 1 || $teach_delivery -eq 1 || $shared_navigation -eq 1 ]]; then
+    # Configure and activate Nav2 once for the whole session.
     start_navigation
     if [[ $nav_check_only -eq 0 ]]; then
       telemetry_args=()
@@ -808,6 +836,7 @@ if [[ $localization == amcl ]]; then
   [[ $localization_only -eq 0 ]] || global_args+=(--stationary-inspection)
   [[ $nav_to_a -eq 0 && $recognize_here -eq 0 && $teach_delivery -eq 0 && -z $resume_run ]] || global_args+=(--continuous-localization --navigation-monitor --external-control-odom)
   [[ -z $resume_run ]] || global_args+=(--resume-delivery)
+  wait_perception_ready
   setsid 9>&- python3 simulation/r3_amcl_bridge.py --map "$map_file" \
     --wait-ready "$run_dir/localization_ready.json" "${initial_pose_args[@]}" "${global_args[@]}" \
     >"$run_dir/localization_bridge.log" 2>&1 &
@@ -886,9 +915,14 @@ fi
 
 if [[ $nav_to_a -eq 1 ]]; then
   echo "Nav2 sẽ đi tới A mới trong: $goal_file"
+  if [[ $nav_check_only -eq 0 && $capture_only -eq 0 ]]; then
+    # Pre-warm YOLO/NCNN in paused mode while Nav2 drives to A so arrival at A
+    # transitions directly into recognition with zero model-import delay.
+    start_perception
+  fi
   navigation_args=(--continuous-localization)
   [[ $shared_navigation -eq 0 ]] || navigation_args+=(--shared-navigation)
-  if [[ $nav_check_only -eq 0 ]]; then
+  if [[ $nav_check_only -eq 0 && $auto_mode -eq 0 ]]; then
     # Show the actual current estimate before authorizing motion. A small
     # map-position error can place A behind a forward-only skid-steer robot.
     if ! python3 9>&- simulation/r3_recognition_goal.py navigate --map "$map_file" \
@@ -898,11 +932,9 @@ if [[ $nav_to_a -eq 1 ]]; then
       exit 2
     fi
     python3 9>&- simulation/r3_navigation_preview.py --report "$run_dir/navigation_start_check.json"
-    if [[ $auto_mode -eq 1 ]]; then
-      echo 'Chế độ tự động (--auto): tự bắt đầu chạy tới A.'
-    else
-      read -r -p 'Nhấn Enter để tiếp tục đến vùng A / nhận diện; Ctrl+C để hủy: '
-    fi
+    read -r -p 'Nhấn Enter để tiếp tục đến vùng A / nhận diện; Ctrl+C để hủy: '
+  elif [[ $nav_check_only -eq 0 ]]; then
+    echo 'Chế độ tự động (--auto): tự bắt đầu chạy tới A.'
   fi
   # Keep the sensor-only localization monitor throughout Nav2 transit. It
   # never publishes control odometry and does not impose short A->C bounds.
@@ -928,7 +960,7 @@ if [[ $nav_to_a -eq 1 || $recognize_here -eq 1 ]]; then
       kill -INT -- "-$navigation_telemetry_pid" 2>/dev/null || true
     fi
     if [[ $shared_navigation -eq 1 ]] && navigation_transition pause; then
-      echo 'Đã tạm ngưng Nav2 để lấy pallet, giữ phiên cho chặng D.'
+      echo 'Giữ Nav2 chạy nền cô lập (/pallet/r3/delivery/*), sẵn sàng ngay cho chặng D.'
     else
       shared_navigation=0
       stop_owned "$navigation_pid"
@@ -959,9 +991,6 @@ if [[ $nav_to_a -eq 1 || $recognize_here -eq 1 ]]; then
     echo 'Đã kiểm tra định vị, Nav2 và bàn giao A→C; không gửi goal và không chạy bánh.'
     exit 0
   fi
-  # Preload YOLO (paused, zero actuators/velocity topics) AFTER trial localization
-  # handoff succeeds so PyTorch/NCNN startup CPU spikes cannot starve AMCL/LiDAR.
-  start_perception
   if [[ $recognize_here -eq 1 ]]; then
     echo 'Đã kiểm tra định vị tại chỗ; giữ nguyên tư thế thực tế để nhận diện pallet.'
   else
@@ -981,9 +1010,11 @@ perception_restarts=0
 
 while true; do
   kill -0 "$bringup_pid" 2>/dev/null || { echo 'Bringup đã dừng; xem bringup.log' >&2; exit 1; }
+  ensure_control_odom_healthy "$run_dir" || exit $?
   prepare_rc=4
   if kill -0 "$perception_pid" 2>/dev/null \
       && python3 9>&- simulation/r3_perception_switch.py recognize --wait-timeout 20; then
+    ensure_control_odom_healthy "$run_dir" || exit $?
     if python3 9>&- simulation/r3_live_prepare.py --output "$run_dir/plan" --timeout 30 --localization "$localization"; then
       break
     else
@@ -993,6 +1024,8 @@ while true; do
   if [[ $prepare_rc -eq 3 ]]; then
     echo 'RGB-D mất dấu trước khi khóa đích; bắt đầu phiên YOLO mới, xe vẫn đứng yên.'
     sleep .2
+  elif [[ $prepare_rc -eq 7 ]]; then
+    ensure_control_odom_healthy "$run_dir" 1 || exit $?
   elif [[ $prepare_rc -eq 6 ]]; then
     python3 9>&- simulation/r3_perception_switch.py pause-yolo --wait-timeout 10 >/dev/null 2>&1 || true
     if [[ ${auto_mode:-0} -eq 1 && -t 0 ]]; then
@@ -1028,6 +1061,7 @@ while true; do
     stop_owned "$perception_pid"
     perception_pid=''
     start_perception
+    wait_perception_ready
   else
     exit "$prepare_rc"
   fi
@@ -1041,6 +1075,10 @@ python3 9>&- simulation/r3_perception_switch.py pause --wait-timeout 15
 echo 'Đã chốt vị trí pallet và tắt YOLO; dừng tracking pallet để giảm tải Pi.'
 echo "Ảnh kế hoạch hai tâm: $run_dir/plan/trajectory.svg"
 if [[ $capture_only -eq 1 ]]; then
+  for _ in {1..80}; do
+    [[ -s "$run_dir/camera_evidence/index.json" ]] && break
+    sleep .1
+  done
   [[ -s "$run_dir/camera_evidence/index.json" ]] || {
     echo 'Chưa lưu được RGB-D gốc; xem perception.log.' >&2
     exit 3
@@ -1076,8 +1114,10 @@ if [[ "$mission_status" == PICKUP_COMPLETE ]]; then
     safety_pid=''
     stop_owned "$control_odom_pid"
     control_odom_pid=''
-    stop_owned "$perception_pid"
-    perception_pid=''
+    if [[ ${auto_mode:-0} -eq 0 ]]; then
+      stop_owned "$perception_pid"
+      perception_pid=''
+    fi
     deliver_pallet "$run_dir/trial/mission_result.json"
     if [[ ${auto_mode:-0} -eq 1 ]]; then
       cycle_end_wall=$(date +%s.%N)

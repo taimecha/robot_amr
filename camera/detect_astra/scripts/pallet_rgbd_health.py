@@ -4,8 +4,8 @@ import math
 
 
 class RGBDHealth:
-    WINDOW_S = 5.0
-    MIN_SAMPLES = 6
+    WINDOW_S = 1.5
+    MIN_SAMPLES = 5
 
     def __init__(self):
         self.reset()
@@ -46,7 +46,7 @@ class RGBDHealth:
         # Stationary acquisition favors quality over frame rate. Freshness still
         # uses the independent 250 ms deadline at the time of readiness.
         stable = (fresh and span >= self.WINDOW_S-.15 and len(good) >= self.MIN_SAMPLES
-                  and ratio >= .98 and spread[0] <= .03 and spread[1] <= .02
+                  and ratio >= .85 and spread[0] <= .03 and spread[1] <= .02
                   and spread[2] <= math.radians(2))
         return dict(stable=bool(stable), window_s=self.WINDOW_S,
                     observed_s=span, samples=len(rows), valid_samples=len(good),

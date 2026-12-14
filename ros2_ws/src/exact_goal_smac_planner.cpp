@@ -68,6 +68,7 @@ public:
     }
     auto plan = nav2_smac_planner::SmacPlanner2D::createPlan(start, goal, cancel_checker);
     std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
+    smoothSmac2DPath(plan, *map);
     appendExactGoal(plan, start, goal, *map, costmap_ros_->getRobotFootprint(), cancel_checker);
     return plan;
   }

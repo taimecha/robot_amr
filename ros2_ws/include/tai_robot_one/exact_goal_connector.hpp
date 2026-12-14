@@ -100,6 +100,82 @@ inline bool exactGoalFootprintClear(
   return true;
 }
 
+inline void smoothSmac2DPath(
+  nav_msgs::msg::Path & path,
+  const nav2_costmap_2d::Costmap2D & map)
+{
+  const size_t n = path.poses.size();
+  if (n < 4) {return;}
+  std::vector<double> orig_x(n), orig_y(n), x(n), y(n);
+  std::vector<unsigned char> orig_cost(n, nav2_costmap_2d::LETHAL_OBSTACLE);
+  for (size_t i = 0; i < n; ++i) {
+    orig_x[i] = x[i] = path.poses[i].pose.position.x;
+    orig_y[i] = y[i] = path.poses[i].pose.position.y;
+    if (!std::isfinite(orig_x[i]) || !std::isfinite(orig_y[i])) {return;}
+    unsigned int mx = 0, my = 0;
+    if (map.worldToMap(orig_x[i], orig_y[i], mx, my)) {
+      orig_cost[i] = map.getCost(mx, my);
+    }
+  }
+  constexpr double kAlphaData = 0.12;
+  constexpr double kAlphaSmooth = 0.38;
+  constexpr double kMaxDisplacementM = 0.10;
+  for (int iter = 0; iter < 25; ++iter) {
+    for (size_t i = 1; i + 1 < n; ++i) {
+      const double nx = x[i] + kAlphaData * (orig_x[i] - x[i]) +
+        kAlphaSmooth * (x[i - 1] + x[i + 1] - 2.0 * x[i]);
+      const double ny = y[i] + kAlphaData * (orig_y[i] - y[i]) +
+        kAlphaSmooth * (y[i - 1] + y[i + 1] - 2.0 * y[i]);
+      if (!std::isfinite(nx) || !std::isfinite(ny) ||
+        std::hypot(nx - orig_x[i], ny - orig_y[i]) > kMaxDisplacementM)
+      {
+        continue;
+      }
+      unsigned int mx = 0, my = 0;
+      if (!map.worldToMap(nx, ny, mx, my)) {continue;}
+      const unsigned char c = map.getCost(mx, my);
+      if (c >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE ||
+        static_cast<int>(c) > static_cast<int>(orig_cost[i]) + 15)
+      {
+        continue;
+      }
+      x[i] = nx;
+      y[i] = ny;
+    }
+  }
+  std::vector<geometry_msgs::msg::PoseStamped> out;
+  out.reserve(n);
+  out.push_back(path.poses.front());
+  for (size_t i = 1; i + 1 < n; ++i) {
+    const auto & prev = out.back().pose.position;
+    if (std::hypot(x[i] - prev.x, y[i] - prev.y) < 0.015 ||
+      std::hypot(x[n - 1] - x[i], y[n - 1] - y[i]) < 0.015)
+    {
+      continue;
+    }
+    auto p = path.poses[i];
+    p.pose.position.x = x[i];
+    p.pose.position.y = y[i];
+    out.push_back(p);
+  }
+  out.push_back(path.poses.back());
+  for (size_t i = 0; i + 1 < out.size(); ++i) {
+    const double dx = out[i + 1].pose.position.x - out[i].pose.position.x;
+    const double dy = out[i + 1].pose.position.y - out[i].pose.position.y;
+    if (std::hypot(dx, dy) >= 0.005) {
+      const double yaw = std::atan2(dy, dx);
+      out[i].pose.orientation.x = 0.0;
+      out[i].pose.orientation.y = 0.0;
+      out[i].pose.orientation.z = std::sin(yaw * 0.5);
+      out[i].pose.orientation.w = std::cos(yaw * 0.5);
+    }
+  }
+  if (out.size() >= 2) {
+    out.back().pose.orientation = out[out.size() - 2].pose.orientation;
+  }
+  path.poses = std::move(out);
+}
+
 inline void appendExactGoal(
   nav_msgs::msg::Path & path, const geometry_msgs::msg::PoseStamped & start,
   const geometry_msgs::msg::PoseStamped & goal,
@@ -127,8 +203,19 @@ inline void appendExactGoal(
       throw nav2_core::NoValidPathCouldBeFound("Exact-goal connector has invalid path geometry");
     }
   }
-  const auto endpoint = path.poses.back().pose.position;
   const auto target = goal.pose.position;
+  // Consolidate final raster/smoothed sub-steps already within the 10 cm checked
+  // connector radius so steep approaches near walls can align smoothly over the
+  // connector instead of forcing an overshot or 1 cm sub-cell kink at the wall.
+  while (path.poses.size() >= 2) {
+    const auto & prior = path.poses[path.poses.size() - 2].pose.position;
+    if (std::hypot(target.x - prior.x, target.y - prior.y) <= kExactGoalMaxConnectorM - 1e-6) {
+      path.poses.pop_back();
+    } else {
+      break;
+    }
+  }
+  const auto endpoint = path.poses.back().pose.position;
   const double distance = std::hypot(target.x - endpoint.x, target.y - endpoint.y);
   if (!std::isfinite(distance) || !std::isfinite(target.z) ||
     distance > kExactGoalMaxConnectorM + 1e-9)
@@ -160,30 +247,73 @@ inline void appendExactGoal(
   // The sweep is checked at every position because the controller may begin
   // its final pivot before reaching the exact endpoint.
   const double spacing = std::min(0.005, map.getResolution() / 4.0);
-  const double connector_yaw = distance > 1e-6 ?
-    std::atan2(target.y - endpoint.y, target.x - endpoint.x) : incoming_yaw;
-  const double entry_sweep = wrapAngle(connector_yaw - incoming_yaw);
-  const double final_sweep = wrapAngle(goal_yaw - connector_yaw);
   const int translations = std::max(1, static_cast<int>(std::ceil(distance / spacing)));
-  const auto check_sweep = [&](double x, double y, double yaw, double sweep) {
-      const int rotations = std::max(1,
-        static_cast<int>(std::ceil(std::abs(sweep) * radius / spacing)));
-      for (int j = 0; j <= rotations; ++j) {
+  const double total_sweep = wrapAngle(goal_yaw - incoming_yaw);
+  const auto sweep_ok = [&](double x, double y, double yaw, double sweep) -> std::optional<double> {
+      return chooseRotation(sweep, [&](double angle) {
+          const int rotations = std::max(1,
+            static_cast<int>(std::ceil(std::abs(angle) * radius / spacing)));
+          for (int j = 0; j <= rotations; ++j) {
+            cancelled();
+            if (!exactGoalFootprintClear(map, footprint, x, y,
+              yaw + angle * static_cast<double>(j) / rotations, spacing))
+            {
+              return false;
+            }
+          }
+          return true;
+        });
+    };
+  const auto translation_clear = [&](double fixed_yaw) -> bool {
+      for (int i = 0; i <= translations; ++i) {
         cancelled();
-        if (!exactGoalFootprintClear(map, footprint, x, y,
-          yaw + sweep * static_cast<double>(j) / rotations, spacing))
-        {
-          throw nav2_core::NoValidPathCouldBeFound("Exact-goal connector padded footprint crosses occupied/unknown/outside map");
+        const double f = static_cast<double>(i) / translations;
+        const double x = endpoint.x + f * (target.x - endpoint.x);
+        const double y = endpoint.y + f * (target.y - endpoint.y);
+        if (!exactGoalFootprintClear(map, footprint, x, y, fixed_yaw, spacing)) {
+          return false;
         }
       }
+      return true;
     };
-  for (int i = 0; i <= translations; ++i) {
-    const double f = static_cast<double>(i) / translations;
-    const double x = endpoint.x + f * (target.x - endpoint.x);
-    const double y = endpoint.y + f * (target.y - endpoint.y);
-    check_sweep(x, y, incoming_yaw, entry_sweep);
-    check_sweep(x, y, connector_yaw, final_sweep);
-    check_sweep(x, y, incoming_yaw, wrapAngle(goal_yaw - incoming_yaw));
+  // Verify at least one collision-free terminal maneuver executed by SafeRotationRPP:
+  // (1) translate at incoming_yaw to target then pivot at target (blocked_pivot_defer),
+  // (2) pivot inside xy_goal_tolerance at endpoint then settle to target at goal_yaw, or
+  // (3) smooth curved tracking interpolating (x, y, yaw) from endpoint to target.
+  const bool translate_then_pivot =
+    translation_clear(incoming_yaw) && sweep_ok(target.x, target.y, incoming_yaw, total_sweep).has_value();
+  const bool pivot_then_translate =
+    sweep_ok(endpoint.x, endpoint.y, incoming_yaw, total_sweep).has_value() && translation_clear(goal_yaw);
+  bool smooth_arc_clear = false;
+  if (!translate_then_pivot && !pivot_then_translate) {
+    for (const double dir : {total_sweep,
+      total_sweep > 0.0 ? total_sweep - 2.0 * M_PI : total_sweep + 2.0 * M_PI})
+    {
+      if (std::abs(dir) > M_PI * 1.25) {continue;}
+      const int steps = std::max(translations,
+        static_cast<int>(std::ceil(std::abs(dir) * radius / spacing)));
+      bool ok = true;
+      for (int i = 0; i <= steps; ++i) {
+        cancelled();
+        const double f = static_cast<double>(i) / steps;
+        if (!exactGoalFootprintClear(map, footprint,
+          endpoint.x + f * (target.x - endpoint.x),
+          endpoint.y + f * (target.y - endpoint.y),
+          incoming_yaw + f * dir, spacing))
+        {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        smooth_arc_clear = true;
+        break;
+      }
+    }
+  }
+  if (!translate_then_pivot && !pivot_then_translate && !smooth_arc_clear) {
+    throw nav2_core::NoValidPathCouldBeFound(
+      "Exact-goal connector padded footprint crosses occupied/unknown/outside map");
   }
   auto exact = goal;
   exact.header = path.header;

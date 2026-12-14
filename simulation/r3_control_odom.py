@@ -165,8 +165,6 @@ class ControlOdomGuard:
         if message.header.frame_id!='odom' or message.child_frame_id not in ('base_footprint','base_link'):
             raise ValueError('invalid EKF frame for control odom')
         stamp=message.header.stamp.sec+message.header.stamp.nanosec*1e-9
-        if not self.fresh(stamp,now,ODOM_MAX_AGE_S):
-            raise IgnoredOdomSample('EKF odom is stale for control odometry')
         p,q=message.pose.pose.position,message.pose.pose.orientation
         values=(p.x,p.y,q.x,q.y,q.z,q.w)
         twist=message.twist.twist
@@ -174,6 +172,21 @@ class ControlOdomGuard:
                 or abs(sum(v*v for v in values[2:])-1.)>.02):
             raise ValueError('invalid EKF pose/twist for control odometry')
         raw=(p.x,p.y,math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z)))
+        if not self.fresh(stamp,now,ODOM_MAX_AGE_S):
+            if (self.raw_stamp is not None and self.reference_state is not None
+                    and now-stamp>=-.05):
+                if stamp<self.raw_stamp:
+                    self.fault='EKF capture clock reversed; restart control odometry'
+                    raise ValueError(self.fault)
+                if stamp-self.raw_stamp>.5:
+                    self.fault='EKF capture gap; restart control odometry'
+                    raise ValueError(self.fault)
+                if math.dist(raw[:2],self.raw_pose[:2])>.10 or abs(wrap(raw[2]-self.raw_pose[2]))>.15:
+                    self.fault='EKF pose jumped; restart control odometry'
+                    raise ValueError(self.fault)
+                if stamp>self.raw_stamp:
+                    self.raw_stamp,self.raw_pose=stamp,raw
+            raise IgnoredOdomSample('EKF odom is stale for control odometry')
         if self.raw_stamp is not None and self.reference_state is not None:
             if stamp<self.raw_stamp:
                 self.fault='EKF capture clock reversed; restart control odometry'
@@ -400,7 +413,8 @@ class ControlOdomNode(Node):
         self.health=self.create_publisher(String,'/pallet/r3/control_odom/status',reliable)
         self.create_subscription(String,'/pallet/r3/localization/status',self.on_state,reliable)
         self.create_subscription(String,'/pallet/r3/control_odom/insertion_request',self.on_insertion_request,reliable)
-        self.create_subscription(Odometry,'/odom',self.on_odom,qos_profile_sensor_data)
+        odom_qos=QoSProfile(depth=60,reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Odometry,'/odom',self.on_odom,odom_qos)
         self.create_timer(.05,self.publish_health)
 
     def on_insertion_request(self,message):

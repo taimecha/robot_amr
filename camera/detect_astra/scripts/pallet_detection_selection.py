@@ -13,7 +13,8 @@ BOX_CLASSES = ('box',)
 # Count only candidates that can qualify semantic acquisition. A weak false
 # positive must not veto a separate, otherwise valid pallet indefinitely.
 MIN_PALLET_CONFIDENCE = .75
-MIN_BOX_CONFIDENCE = .75
+MIN_LOADED_PALLET_CONFIDENCE = .65
+MIN_BOX_CONFIDENCE = .68
 # Measured on Astra Pro real lab captures: green pallet = 39-80%, wood pallet = 0.1%.
 MIN_GREEN_RATIO = .15
 
@@ -134,10 +135,15 @@ def evaluate_loaded_pallet_scene(boxes, classes, confidence, names,
                                  require_green=False,
                                  image_bgr=None,
                                  masks=None,
+                                 min_pallet_confidence=None,
                                  min_box_confidence=MIN_BOX_CONFIDENCE,
                                  min_green_ratio=MIN_GREEN_RATIO):
     """Classify a YOLO frame and enforce cargo (Box on pallet) and optional green-pallet rules."""
-    pallet_indices = unique_pallet_indices(boxes, classes, confidence, names)
+    if min_pallet_confidence is None:
+        min_pallet_confidence = (MIN_LOADED_PALLET_CONFIDENCE
+                                 if require_cargo else MIN_PALLET_CONFIDENCE)
+    pallet_indices = unique_class_indices(boxes, classes, confidence, names,
+                                          PALLET_CLASSES, min_pallet_confidence)
     box_indices = unique_class_indices(boxes, classes, confidence, names,
                                        BOX_CLASSES, min_box_confidence)
     pallet_cargo_map = {
@@ -231,7 +237,7 @@ def evaluate_loaded_pallet_scene(boxes, classes, confidence, names,
                 rejection_code = 'NO_LOADED_PALLET'
                 rejection_reason = (
                     f'Từ chối: không phát hiện pallet xanh có hàng đạt ngưỡng tin cậy '
-                    f'(pallet >= {MIN_PALLET_CONFIDENCE:.2f}, Box >= {min_box_confidence:.2f}).'
+                    f'(pallet >= {min_pallet_confidence:.2f}, Box >= {min_box_confidence:.2f}).'
                 )
         elif require_cargo:
             if pallet_indices and not box_indices:
@@ -247,7 +253,7 @@ def evaluate_loaded_pallet_scene(boxes, classes, confidence, names,
                 rejection_code = 'NO_LOADED_PALLET'
                 rejection_reason = (
                     f'Từ chối: không phát hiện pallet có hàng đạt ngưỡng tin cậy '
-                    f'(pallet >= {MIN_PALLET_CONFIDENCE:.2f}, Box >= {min_box_confidence:.2f}).'
+                    f'(pallet >= {min_pallet_confidence:.2f}, Box >= {min_box_confidence:.2f}).'
                 )
         elif require_green:
             rejection_code = 'NON_GREEN_PALLET' if pallet_indices else 'NO_PALLET'

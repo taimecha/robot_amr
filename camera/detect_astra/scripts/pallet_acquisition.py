@@ -20,7 +20,7 @@ def valid_target(msg, now_s):
 
 
 class AcquisitionSession:
-    MIN_SECONDS = 3.0
+    MIN_SECONDS = 1.2
     # One missed 1-Hz neural inference must not discard two good independent
     # classifications of the same tracked pallet. This is semantic identity
     # only; every result is fresh when admitted and metric RGB-D gates below
@@ -44,6 +44,7 @@ class AcquisitionSession:
         self.detections = deque(maxlen=8)
         self.targets = deque(maxlen=64)
         self.last_detection = None
+        self.missed_detections = 0
         self.last_target = None
         self.target_received = None
         self.target_ok = False
@@ -55,20 +56,26 @@ class AcquisitionSession:
         self.reason = 'Đang nhận diện pallet; chờ đủ dữ liệu mới và ổn định'
         self.detections.clear(); self.targets.clear()
         self.last_detection = self.last_target = self.target_received = None
+        self.missed_detections = 0
         self.target_ok = False
 
-    def detection(self, stamp, wall, ros, valid, confidence=0., bbox=(), label=''):
+    def detection(self, stamp, wall, ros, valid, confidence=0., bbox=(), label='',
+                  min_confidence=MIN_PALLET_CONFIDENCE):
         if self.phase != 'ACQUIRING' or stamp < self.started_ros:
             return
         if self.last_detection is not None and stamp <= self.last_detection:
             return
         self.last_detection = stamp
         if (not valid or not -.05 <= ros-stamp <= self.seed_age_s or not math.isfinite(confidence)
-                or not MIN_PALLET_CONFIDENCE <= confidence <= 1. or label not in PALLET_CLASSES
+                or not min_confidence <= confidence <= 1. or label not in PALLET_CLASSES
                 or len(bbox) != 4 or not all(math.isfinite(v) for v in bbox)
                 or bbox[2] <= bbox[0] or bbox[3] <= bbox[1]):
-            self.detections.clear()
+            self.missed_detections += 1
+            if (not self.detections or self.missed_detections >= 2
+                    or stamp - self.detections[-1][0] > self.MAX_DETECTION_GAP_S):
+                self.detections.clear()
             return
+        self.missed_detections = 0
         if self.detections:
             previous = self.detections[-1]
             a, b = bbox, previous[2]

@@ -7,7 +7,7 @@ import time
 
 import rclpy
 from lifecycle_msgs.srv import GetState
-from nav2_msgs.srv import ManageLifecycleNodes
+from nav2_msgs.srv import ClearEntireCostmap, ManageLifecycleNodes
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 
@@ -146,6 +146,18 @@ def navigation_transition(node, executor, transition, deadline):
         raise RuntimeError('Nav2 không xác nhận thao tác '+transition)
 
 
+def clear_costmaps_on_resume(node, executor, timeout_s=1.5):
+    for srv_name in ('/global_costmap/clear_entirely_global_costmap',
+                     '/local_costmap/clear_entirely_local_costmap'):
+        client = node.create_client(ClearEntireCostmap, srv_name)
+        try:
+            if client.wait_for_service(timeout_sec=min(.5, timeout_s)):
+                fut = client.call_async(ClearEntireCostmap.Request())
+                executor.spin_until_future_complete(fut, timeout_sec=min(.5, timeout_s))
+        finally:
+            node.destroy_client(client)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timeout',type=float,default=30.)
@@ -154,6 +166,7 @@ def main():
     parser.add_argument('--startup-log',type=Path,
                         help='Exit early if this attempt\'s lifecycle manager aborts bringup')
     parser.add_argument('--navigation-transition',choices=('pause','resume'))
+    parser.add_argument('--poll-period',type=float,default=.20)
     args=parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout<=0:
         parser.error('--timeout must be finite and positive')
@@ -172,11 +185,13 @@ def main():
             node.destroy_client(client)
             return node.create_client(GetState,f'/{name}/get_state')
         poll=LifecyclePoll({name:node.create_client(GetState,f'/{name}/get_state') for name in names},
-                           poll_period_s=.5,recreate_client=recreate)
+                           poll_period_s=max(.02, args.poll_period),recreate_client=recreate)
         active=wait_active(poll,max(0.,deadline-time.monotonic()),
                            lambda seconds:executor.spin_once(timeout_sec=seconds),
                            report=lambda message:print(message,flush=True),startup_log=args.startup_log,
                            expected_state=2 if args.navigation_transition=='pause' else 3)
+        if active and args.navigation_transition=='resume':
+            clear_costmaps_on_resume(node, executor)
         return 0 if active else 2
     except RuntimeError as exc:
         print(str(exc),flush=True)

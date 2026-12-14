@@ -150,6 +150,17 @@ class TrajectoryAccumulator:
             return True
         return False
 
+    def _splice_if_rerouted(self, old_leg, points, detour_threshold_m=0.06):
+        if len(old_leg) < 2 or len(points) < 2:
+            return None
+        nearest_idx = min(range(len(old_leg)),
+                          key=lambda i: xy_distance(old_leg[i], points[0]))
+        tail = old_leg[nearest_idx:]
+        max_dev = max(min(xy_distance(pt, t) for t in tail) for pt in points[1:])
+        if max_dev <= detour_threshold_m:
+            return None
+        return list(old_leg[:nearest_idx]) + list(points)
+
     def update_nav_plan(self, points, *, delivery_phase):
         if not points:
             return False
@@ -162,6 +173,10 @@ class TrajectoryAccumulator:
                     and xy_distance(self.leg_to_a_origin, points[0]) <= self.leg_lock_move_m):
                 self.leg_to_a = list(points)
                 return True
+            spliced = self._splice_if_rerouted(self.leg_to_a, points)
+            if spliced is not None:
+                self.leg_to_a = spliced
+                return True
             return False
         if not self.leg_to_d:
             self.leg_to_d = list(points)
@@ -170,6 +185,10 @@ class TrajectoryAccumulator:
         if (self.leg_to_d_origin is not None
                 and xy_distance(self.leg_to_d_origin, points[0]) <= self.leg_lock_move_m):
             self.leg_to_d = list(points)
+            return True
+        spliced = self._splice_if_rerouted(self.leg_to_d, points)
+        if spliced is not None:
+            self.leg_to_d = spliced
             return True
         return False
 

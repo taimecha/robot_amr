@@ -52,6 +52,7 @@ class TargetNode(CameraReceiver):
         self.info_wait_started_at = None
         evidence_dir = getattr(args, 'measurement_evidence_dir', None)
         self.measurement_evidence = MeasurementEvidenceRecorder(evidence_dir) if evidence_dir else None
+        self._evidence_flush_thread = None
         self.publisher = self.create_publisher(PalletTarget, '/pallet/target', 1)
         self.tracking_publisher = self.create_publisher(String, '/pallet/tracking/status', 1)
         self.preview_publisher = self.create_publisher(
@@ -73,18 +74,24 @@ class TargetNode(CameraReceiver):
         response.message = ('Pallet tracking paused; locked target remains unchanged'
                             if request.data else 'Pallet tracking resumed; new YOLO seed required')
         if request.data and self.measurement_evidence is not None:
-            try:
-                index = self.measurement_evidence.flush()
-                delta = index['closest_capture_delta_s']
-                relation = f'{delta:+.3f} s from locked capture' if delta is not None else 'no locked snapshot'
-                response.message += (f'; RGB-D evidence saved: {self.measurement_evidence.directory}'
-                                     f' ({relation})')
-            except Exception as exc:
-                # Recording failures must be visible without crashing the
-                # measurement node in the middle of its service response.
-                warning = f'RGB-D evidence save failed: {exc}'
-                self.get_logger().error(warning)
-                response.message += '; WARNING: ' + warning
+            previous = self._evidence_flush_thread
+            if previous is not None and previous.is_alive():
+                response.message += f'; RGB-D evidence flushing: {self.measurement_evidence.directory}'
+            else:
+                def _flush_evidence():
+                    try:
+                        index = self.measurement_evidence.flush()
+                        delta = index['closest_capture_delta_s']
+                        relation = f'{delta:+.3f} s from locked capture' if delta is not None else 'no locked snapshot'
+                        self.get_logger().info(
+                            f'RGB-D evidence saved: {self.measurement_evidence.directory} ({relation})')
+                    except Exception as exc:
+                        self.get_logger().error(f'RGB-D evidence save failed: {exc}')
+
+                self._evidence_flush_thread = threading.Thread(
+                    target=_flush_evidence, name='rgbd_evidence_flush', daemon=False)
+                self._evidence_flush_thread.start()
+                response.message += f'; RGB-D evidence saving in background: {self.measurement_evidence.directory}'
         return response
 
     def on_session(self, msg):
@@ -396,7 +403,7 @@ def main():
                 continue
             pair = node.take_pair()
             if pair is None:
-                if now-last_pair > args.max_age_ms / 1000 and now-last_invalid > .2:
+                if now-last_pair > max(.6, args.max_age_ms / 1000) and now-last_invalid > .25:
                     # Numbers become invalid now. Preserve visual state only
                     # within its separate 500-ms optical-flow gap limit.
                     if now-last_pair > 1.2:
@@ -447,6 +454,8 @@ def main():
         spin_stop.set()
         executor.wake()
         thread.join(timeout=1)
+        if node._evidence_flush_thread is not None:
+            node._evidence_flush_thread.join(timeout=8.)
         executor.shutdown()
         node.destroy_node()
         if rclpy.ok():

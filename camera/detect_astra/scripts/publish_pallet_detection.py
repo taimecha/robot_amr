@@ -16,7 +16,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.task import Future
-from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from sensor_msgs.msg import Image, CompressedImage
 from std_msgs.msg import Bool, String
@@ -32,7 +32,8 @@ from pallet_acquisition import AcquisitionSession, valid_target
 from pallet_goal_gate import RecognitionGoalGate
 from pallet_rgbd_health import RGBDHealth
 from pallet_detection_selection import (evaluate_loaded_pallet_scene, PALLET_CLASSES,
-                                        MIN_PALLET_CONFIDENCE, MIN_BOX_CONFIDENCE)
+                                        MIN_PALLET_CONFIDENCE, MIN_LOADED_PALLET_CONFIDENCE,
+                                        MIN_BOX_CONFIDENCE)
 
 
 def annotate_detection_preview(image, boxes, classes, confidences, names, scene, inference_ms):
@@ -163,7 +164,8 @@ class DetectionNode(Node):
                          last_issue=self.last_issue,
                          require_cargo=self.require_cargo,
                          require_green=self.require_green,
-                         min_pallet_confidence=MIN_PALLET_CONFIDENCE,
+                         min_pallet_confidence=(MIN_LOADED_PALLET_CONFIDENCE
+                                                if self.require_cargo else MIN_PALLET_CONFIDENCE),
                          min_box_confidence=MIN_BOX_CONFIDENCE,
                          pallet_candidates=list(self.pallet_candidates),
                          all_detections=list(self.all_detections),
@@ -224,6 +226,12 @@ class DetectionNode(Node):
         now, wall = self.get_clock().now().nanoseconds/1e9, time.monotonic()
         with self.lock:
             valid = valid_target(msg, now)
+            msg_status = (msg.status or '').strip()
+            if not valid and msg_status.startswith(('Waiting for synchronized RGB / Depth', 'SYNC_WAIT:')):
+                # Asynchronous 15-Hz UVC RGB / 30-Hz Depth poll ticks without a new
+                # pair are inter-frame waits, not tracking loss. Freshness deadlines
+                # in measurement_ready and RGBDHealth remain enforced independently.
+                return
             capture_ros = stamp_ns(msg)/1e9
             post_yolo_sample = (self.measure_after_ros is not None
                 and capture_ros > self.measure_after_ros
@@ -445,6 +453,7 @@ class DetectionNode(Node):
                     or not -.1 <= capture_age <= self.args.max_age_ms/1000):
                 self.last_issue = f'Waiting for fresh RGB; previous capture age {capture_age*1000:.0f} ms'
                 return None
+            self.last_issue = ''
             return msg
 
     def publish_result(self, msg, generation):
@@ -456,7 +465,9 @@ class DetectionNode(Node):
                 return False
             self.acquisition.detection(stamp_ns(msg)/1e9, wall, now,
                 msg.valid and msg.header.frame_id == OPTICAL_FRAME, msg.confidence,
-                msg.bbox_xyxy, msg.class_name.strip().lower())
+                msg.bbox_xyxy, msg.class_name.strip().lower(),
+                min_confidence=(MIN_LOADED_PALLET_CONFIDENCE
+                                if self.require_cargo else MIN_PALLET_CONFIDENCE))
             started = time.monotonic()
             self.publisher.publish(msg)
             self.seed_publish_ms = (time.monotonic()-started)*1000
@@ -657,9 +668,8 @@ def configure_detector_transport():
 
 def main():
     args = parse_args('detector')
-    # Prefer current camera/measurement callbacks when inference saturates CPU.
-    # This affects only the detector process, not the RGB-D tracker.
-    os.nice(2)
+    # Keep real-time serial/EKF/camera bridges slightly ahead of YOLO warmup/inference.
+    os.nice(1)
     cv2.setNumThreads(1)
     model = load_model(args)
     print('YOLO model ready; waiting for a fresh recognition request.' if args.start_paused
@@ -667,7 +677,7 @@ def main():
     configure_detector_transport()
     rclpy.init()
     node = DetectionNode(args)
-    executor = SingleThreadedExecutor()
+    executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(node)
     spin_stop = threading.Event()
     def on_term(*_):

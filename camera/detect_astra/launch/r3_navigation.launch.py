@@ -47,9 +47,10 @@ def navigation_parameters(loaded_delivery=False, camera_obstacles=False):
     # Retain the real drivetrain's active speed floor. The previous 0.05 m/s
     # approach and 0.20 rad/s cap were below the existing controller's loaded
     # translation/rotation floors and could produce ineffective commands.
-    control['FollowPath'].update(desired_linear_vel=.18,min_approach_linear_velocity=.10,
-        regulated_linear_scaling_min_speed=.10,rotate_to_heading_angular_vel=.35,
-        rotate_to_heading_min_angle=.60,
+    control['FollowPath'].update(desired_linear_vel=.15,min_approach_linear_velocity=.09,
+        lookahead_dist=.34,min_lookahead_dist=.26,max_lookahead_dist=.38,lookahead_time=1.8,
+        regulated_linear_scaling_min_radius=.65,regulated_linear_scaling_min_speed=.09,
+        rotate_to_heading_angular_vel=.28,rotate_to_heading_min_angle=.85,
         predictive_terminal_braking=True,terminal_command_latency=.25,
         terminal_angular_deceleration=1.5,allow_short_rear_goal_correction=True,
         allow_reverse_route_tracking=False,terminal_reverse_speed=.10,
@@ -61,7 +62,9 @@ def navigation_parameters(loaded_delivery=False, camera_obstacles=False):
     for name in ('GridShortest','GridBased'):
         planner[name].update(plugin='tai_robot_one::ExactGoalSmac2D',
             tolerance=0.,use_final_approach_orientation=False,
-            prefer_straight_path=True,
+            prefer_straight_path=False,
+            cost_travel_multiplier=2.2,
+            smooth_path=True,
             straight_goal_xy_tolerance=control['general_goal_checker']['xy_goal_tolerance'])
     for layer in ('local_costmap','global_costmap'):
         costmap=params[layer][layer]['ros__parameters']
@@ -69,12 +72,20 @@ def navigation_parameters(loaded_delivery=False, camera_obstacles=False):
             if optional in costmap:
                 costmap[optional]['enabled']=bool(camera_obstacles) if optional=='camera_obstacle_layer' else False
         if camera_obstacles and 'camera_obstacle_layer' in costmap:
-            cam_src = costmap['camera_obstacle_layer'].get('camera_obstacle_scan', {})
+            cam_layer = costmap['camera_obstacle_layer']
+            # Low obstacles (< LiDAR plane) drop out of the +/-30 deg RGB-D FOV
+            # and cast +inf shadows inside <0.60 m; retain them across the leg
+            # so replanning keeps following the avoidance trajectory.
+            cam_layer['footprint_clearing_enabled'] = False
+            cam_src = cam_layer.get('camera_obstacle_scan', {})
             # Clear the 0.78 m loaded pallet nose so carried pallet cannot self-mark.
-            min_r = 0.85 if loaded_delivery else 0.60
+            min_r = 0.88 if loaded_delivery else 0.60
+            cam_src['clearing'] = False
+            cam_src['inf_is_valid'] = False
             cam_src['obstacle_min_range'] = min_r
+            cam_src['obstacle_max_range'] = 2.40
             cam_src['raytrace_min_range'] = min_r
-        costmap.update(update_frequency=5.,publish_frequency=2.)
+        costmap.update(update_frequency=6.,publish_frequency=3.)
         if loaded_delivery:
             # Same chassis and front projection as at A. Widen the front
             # for the 355 mm pallet, its alignment tolerance and map padding.
@@ -85,8 +96,8 @@ def navigation_parameters(loaded_delivery=False, camera_obstacles=False):
     # Nav2 cruise/turn speeds, but above the measured loaded speed floors.
     drive=yaml.safe_load((root/'ros2_ws/config/ros2_controllers_real.yaml').read_text())
     drive=drive['base_controller']['ros__parameters']
-    smoother.update(max_velocity=[.18,0.,.35],min_velocity=[-.10,0.,-.35],
-        max_accel=[.10,0.,.6],max_decel=[drive['linear.x.max_deceleration'],0.,
+    smoother.update(max_velocity=[.15,0.,.32],min_velocity=[-.10,0.,-.32],
+        max_accel=[.15,0.,1.35],max_decel=[drive['linear.x.max_deceleration'],0.,
                                        drive['angular.z.max_deceleration']])
     behavior=params['behavior_server']['ros__parameters']
     behavior.update(max_rotational_vel=.30,min_rotational_vel=.22)
@@ -95,11 +106,19 @@ def navigation_parameters(loaded_delivery=False, camera_obstacles=False):
         source_timeout=.5,observation_sources=['scan'])
     monitor['scan']['topic']='/scan_filtered'
     monitor['VelocityStop']['translation_reverse']['linear_min']=-.12
+    for subpoly in ('translation_forward','translation_reverse','rotation_and_rest'):
+        if subpoly in monitor['VelocityStop']:
+            monitor['VelocityStop'][subpoly]['theta_min']=-.60
+            monitor['VelocityStop'][subpoly]['theta_max']=.60
+    if 'FootprintApproach' in monitor:
+        monitor['FootprintApproach']['time_before_collision']=.90
     # Retain the complete body/fork stopping envelope and footprint prediction.
     monitor['VelocityStop']['enabled']=True
     if loaded_delivery:
         stop=monitor['VelocityStop']
-        stop['translation_forward']['points']='[[0.88,0.28],[0.88,-0.28],[0.48,-0.35],[-0.37,-0.29],[-0.37,0.29],[0.48,0.35]]'
+        # Match side width to the padded costmap footprint (+/-0.245 front, +/-0.275 body)
+        # while retaining forward stopping margin so gaps cleared by Smac2D stay drivable.
+        stop['translation_forward']['points']='[[0.84,0.25],[0.84,-0.25],[0.42,-0.28],[-0.35,-0.28],[-0.35,0.28],[0.42,0.28]]'
         stop['translation_reverse']['points']='[[0.82,0.26],[0.82,-0.26],[0.42,-0.29],[-0.50,-0.35],[-0.50,0.35],[0.42,0.29]]'
         stop['rotation_and_rest']['points']=params['local_costmap']['local_costmap']['ros__parameters']['footprint']
     return params

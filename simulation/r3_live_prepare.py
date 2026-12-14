@@ -634,6 +634,18 @@ def main():
                 continue
             last_check_wall = wall
             now_ros = node.get_clock().now().nanoseconds*1e-9
+            if (args.localization == 'amcl' and wall - started_wall >= 2.0
+                    and isinstance(node.control_localization_status, dict)
+                    and (node.control_localization_status.get('integrity_fault')
+                         or node.control_localization_status.get('ready') is False)):
+                reason = (node.control_localization_status.get('integrity_fault')
+                          or node.control_localization_status.get('reason')
+                          or 'control odometry not ready')
+                print(json.dumps(dict(
+                    status='RESTART_CONTROL_ODOM',
+                    reason='Control odometry unavailable: ' + str(reason),
+                    last_status=node.status, robot_commands=0), ensure_ascii=False), flush=True)
+                return 7
             issue = perception_stall(node.status, now_ros, wall-node.status_wall, wall-started_wall)
             if issue:
                 print(json.dumps(dict(status='RESTART_PERCEPTION', reason=issue,
@@ -671,7 +683,7 @@ def main():
             now_ros = node.get_clock().now().nanoseconds * 1e-9
             if (time.monotonic()-node.status_wall > .5
                     or not rgbd_qualified(node.status or {}, samples, now_ros)
-                    or time.monotonic()-last_attempt < 1.):
+                    or time.monotonic()-last_attempt < .2):
                 continue
             last_attempt = time.monotonic()
             try:

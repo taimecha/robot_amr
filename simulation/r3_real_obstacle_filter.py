@@ -138,7 +138,7 @@ class ScanStopEvidence:
         return path
 
 
-def read_real_target(path, allow_provisional=False, max_age_s=30.):
+def read_real_target(path, allow_provisional=False, max_age_s=60.):
     data = json.loads(path.read_text())
     plan = FrozenPlan(**{key: data[key] for key in
                          ('target_json', 'geometry_json', 'phases_json', 'config_json')})

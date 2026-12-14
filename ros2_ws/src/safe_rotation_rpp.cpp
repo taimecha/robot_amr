@@ -399,20 +399,25 @@ private:
         const auto chosen = chooseRotation(angle,
             [&](double sweep) {return sweepClear(pose, yaw, sweep);},
           allow_long);
-        if (!chosen) {
+        if (chosen) {
+          if (std::abs(*chosen) > StationaryTurnGuard::kMaxSweep) {
+            turn_limit_exceeded_ = true;
+            publishTurnLimit();
+            throw nav2_core::NoValidControl("Safe heading sweep exceeds stationary turn limit");
+          }
+          remaining_ = *chosen;
+          turn_tolerance_ = goal_rotation ? yaw_tolerance : 0.04;
+          turning_ = true;
+          turning_to_goal_ = goal_rotation;
+          last_yaw_ = yaw;
+        } else if (goal_rotation || target.at_turn || std::abs(angle) >= 1.85) {
           rotation_blocked_ = true;
           throw nav2_core::NoValidControl("Both complete heading sweeps blocked; replan required");
+        } else {
+          RCLCPP_WARN_THROTTLE(logger_, *costmap_ros_->get_clock(), 1000,
+            "Stationary heading sweep blocked (%.1f deg); trying collision-checked curved tracking",
+            angle * 180.0 / kPi);
         }
-        if (std::abs(*chosen) > StationaryTurnGuard::kMaxSweep) {
-          turn_limit_exceeded_ = true;
-          publishTurnLimit();
-          throw nav2_core::NoValidControl("Safe heading sweep exceeds stationary turn limit");
-        }
-        remaining_ = *chosen;
-        turn_tolerance_ = goal_rotation ? yaw_tolerance : 0.04;
-        turning_ = true;
-        turning_to_goal_ = goal_rotation;
-        last_yaw_ = yaw;
       }
     } else {
       remaining_ -= wrapAngle(yaw - last_yaw_);
@@ -520,6 +525,8 @@ private:
     is_rotating_to_heading_pub_->publish(rotating);
     double lookahead = std::min(getLookAheadDistance(velocity), target.lookahead_limit);
     lookahead = std::max(0.015, lookahead);
+    const double min_tracking_lookahead =
+      short_reverse_plan_ ? 0.05 : std::min(0.18, lookahead);
     while (true) {
       const auto carrot = getLookAheadPoint(lookahead, plan);
       const auto & p = carrot.pose.position;
@@ -528,14 +535,16 @@ private:
       carrot_marker.point = p;
       carrot_pub_->publish(carrot_marker);
       const double d2 = p.x * p.x + p.y * p.y;
-      const double curvature = d2 > 0.0001 ? 2.0 * p.y / d2 : 0.0;
+      const double eff_d2 = short_reverse_plan_ ? d2 : std::max(d2, 0.22 * 0.22);
+      const double curvature = d2 > 0.0001 ? 2.0 * p.y / eff_d2 : 0.0;
       double linear = params_->desired_linear_vel;
       double sign = 1.0;
       applyConstraints(curvature, velocity,
         collision_checker_->costAtPose(pose.pose.position.x, pose.pose.position.y),
         plan, linear, sign);
       if (short_reverse_plan_) {linear = -std::min(linear, 0.08);}
-      const double angular = linear * curvature;
+      const double angular = short_reverse_plan_ ?
+        linear * curvature : std::clamp(linear * curvature, -0.26, 0.26);
       const double carrot_distance = std::hypot(p.x, p.y);
       if (!params_->use_collision_detection ||
         !collision_checker_->isCollisionImminent(pose, linear, angular, carrot_distance))
@@ -546,8 +555,8 @@ private:
         command.twist.angular.z = angular;
         return command;
       }
-      if (lookahead <= 0.05) {break;}
-      lookahead = std::max(0.05, lookahead * 0.5);
+      if (lookahead <= min_tracking_lookahead + 1e-6) {break;}
+      lookahead = std::max(min_tracking_lookahead, lookahead * 0.7);
     }
     throw nav2_core::NoValidControl("No collision-free tracking arc on the immediate path");
   }

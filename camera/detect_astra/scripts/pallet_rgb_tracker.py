@@ -48,9 +48,14 @@ class PalletRGBTracker:
     def _features(self):
         points, labels = [], []
         for index, leg in enumerate(self.legs):
-            support = cv2.dilate(leg, np.ones((5, 5), np.uint8))
+            # Include the leg's outer boundary with the floor/cavity so smooth
+            # painted wooden legs still yield crisp, trackable corners.
+            support = cv2.dilate(leg, np.ones((9, 9), np.uint8))
             found = cv2.goodFeaturesToTrack(self.gray, maxCorners=60, qualityLevel=.01,
                                            minDistance=3, mask=support, blockSize=3)
+            if found is None or len(found) < 12:
+                found = cv2.goodFeaturesToTrack(self.gray, maxCorners=60, qualityLevel=.001,
+                                               minDistance=2, mask=support, blockSize=3)
             if found is None or len(found) < 4:
                 raise ValueError('front leg has insufficient RGB tracking features')
             points.append(found)
