@@ -383,14 +383,14 @@ Visualization Manager:
       Class: rviz_default_plugins/TopDownOrtho
       Name: Current View
       Target Frame: map
-      Scale: 65
+      Scale: 195
       Angle: 0
-      X: 1.7
-      Y: 1.2
+      X: 1.75
+      Y: 1.05
 Window Geometry:
   Width: 1400
-  Height: 900
-  Hide Left Dock: false
-  Hide Right Dock: false
+  Height: 1120
+  Hide Left Dock: true
+  Hide Right Dock: true
   Navigation 2:
     collapsed: false

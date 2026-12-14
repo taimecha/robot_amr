@@ -33,5 +33,5 @@ def generate_launch_description():
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
              name='r3_safety_manager', output='screen', parameters=[{
                  'autostart': True, 'node_names': ['r3_collision_monitor'],
-                 'bond_timeout': 2.0, 'attempt_respawn_reconnection': False}]),
+                 'bond_timeout': 6.0, 'attempt_respawn_reconnection': False}]),
     ])

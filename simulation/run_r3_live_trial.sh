@@ -188,6 +188,7 @@ inspection_costmaps_pid=''
 a_watch_pid=''
 delivery_pid=''
 trajectory_viz_pid=''
+rgb_stream_pid=''
 
 group_running() {
   local group=$1
@@ -357,6 +358,32 @@ render_cycle_outputs() {
   fi
 }
 
+start_safety_monitor() {
+  local out_dir=$1
+  local attempt
+  for attempt in 1 2 3; do
+    stop_owned "${safety_pid:-}"
+    safety_pid=''
+    setsid 9>&- ros2 launch camera/detect_astra/launch/r3_safety.launch.py \
+      plan:="$plan" diagnostics_dir:="$out_dir" >"$out_dir/safety.log" 2>&1 &
+    safety_pid=$!
+    for _ in {1..100}; do
+      if grep -q 'Managed nodes are active' "$out_dir/safety.log" 2>/dev/null; then
+        kill -0 "$safety_pid" 2>/dev/null && return 0
+        break
+      fi
+      kill -0 "$safety_pid" 2>/dev/null || break
+      sleep .1
+    done
+    echo "Bộ dừng vật cản chưa ACTIVE ở lần $attempt/3; khởi động lại..." >&2
+    stop_owned "$safety_pid"
+    safety_pid=''
+    sleep .3
+  done
+  echo "Bộ dừng vật cản chưa sẵn sàng sau 3 lần thử; xem $out_dir/safety.log" >&2
+  return 1
+}
+
 ensure_control_odom_healthy() {
   local diag_dir=$1
   local diag_file="$diag_dir/control_odom_status.jsonl"
@@ -459,8 +486,6 @@ run_repeat_cycle() {
     navigation_pid=''
   fi
 
-  start_perception
-
   setsid 9>&- python3 simulation/r3_control_odom.py --map "$map_file" \
     --diagnostics "$cycle_dir/control_odom_status.jsonl" >"$cycle_dir/control_odom.log" 2>&1 &
   control_odom_pid=$!
@@ -473,6 +498,10 @@ run_repeat_cycle() {
     2>&1 | tee 9>&- "$cycle_dir/localization_at_A.log"
   local loc_rc=${PIPESTATUS[0]}
   [[ $loc_rc -eq 0 ]] || return "$loc_rc"
+
+  # Start YOLO warmup AFTER trial localization handoff completes so PyTorch/NCNN
+  # import cannot starve stationary LiDAR/AMCL callbacks during handoff.
+  start_perception
 
   local home_args=(--execute --telemetry "$cycle_dir/lift_home_telemetry.jsonl")
   [[ $retry_home -eq 0 ]] || home_args+=(--retry-home)
@@ -543,15 +572,7 @@ run_repeat_cycle() {
     return 1
   }
   python3 9>&- simulation/r3_perception_switch.py pause --wait-timeout 15 || return $?
-  setsid 9>&- ros2 launch camera/detect_astra/launch/r3_safety.launch.py plan:="$plan" diagnostics_dir:="$cycle_dir" \
-    >"$cycle_dir/safety.log" 2>&1 &
-  safety_pid=$!
-  for _ in {1..50}; do
-    grep -q 'Managed nodes are active' "$cycle_dir/safety.log" 2>/dev/null && break
-    kill -0 "$safety_pid" 2>/dev/null || break
-    sleep .1
-  done
-  kill -0 "$safety_pid" 2>/dev/null || { echo "Bộ dừng vật cản đã dừng; xem $cycle_dir/safety.log" >&2; return 1; }
+  start_safety_monitor "$cycle_dir" || return $?
   ensure_control_odom_healthy "$cycle_dir" || return $?
 
   local rep_trial_mode=(--pickup --deliver-after-pickup --yes)
@@ -627,6 +648,7 @@ cleanup() {
   stop_owned "$perception_pid"
   stop_owned "$rviz_pid"
   stop_owned "$trajectory_viz_pid"
+  stop_owned "$rgb_stream_pid"
   stop_owned "$control_odom_pid"
   stop_owned "$localization_bridge_pid"
   stop_owned "$localization_pid"
@@ -709,6 +731,11 @@ else
   ASTRA_POINT_CLOUD=false setsid 9>&- bash camera/detect_astra/scripts/open_registered_astra.sh \
     >"$run_dir/camera.log" 2>&1 &
   camera_pid=$!
+fi
+if ! pgrep -f 'r3_rgb_stream_relay\.py' >/dev/null; then
+  setsid 9>&- python3 simulation/r3_rgb_stream_relay.py --port 8087 --max-fps 12 --jpeg-quality 65 \
+    >"$run_dir/rgb_stream_relay.log" 2>&1 &
+  rgb_stream_pid=$!
 fi
 
 echo 'Mở phần cứng, odom và LiDAR dừng vật cản...'
@@ -912,11 +939,6 @@ if [[ $nav_to_a -eq 1 || $recognize_here -eq 1 ]]; then
       navigation_telemetry_pid=''
     fi
   fi
-  # Preload YOLO (paused, zero actuators/velocity topics) in parallel with
-  # trial localization handoff and lift homing so model warmup is hidden.
-  if [[ $nav_check_only -eq 0 ]]; then
-    start_perception
-  fi
   # Preserve the accepted AMCL posterior. Restarting this monitor and forcing
   # the same parked scene through AMCL again can collapse particle support.
   handoff_name=localization_at_A
@@ -937,6 +959,9 @@ if [[ $nav_to_a -eq 1 || $recognize_here -eq 1 ]]; then
     echo 'Đã kiểm tra định vị, Nav2 và bàn giao A→C; không gửi goal và không chạy bánh.'
     exit 0
   fi
+  # Preload YOLO (paused, zero actuators/velocity topics) AFTER trial localization
+  # handoff succeeds so PyTorch/NCNN startup CPU spikes cannot starve AMCL/LiDAR.
+  start_perception
   if [[ $recognize_here -eq 1 ]]; then
     echo 'Đã kiểm tra định vị tại chỗ; giữ nguyên tư thế thực tế để nhận diện pallet.'
   else
@@ -1025,15 +1050,7 @@ if [[ $capture_only -eq 1 ]]; then
   exit 0
 fi
 
-setsid 9>&- ros2 launch camera/detect_astra/launch/r3_safety.launch.py plan:="$plan" diagnostics_dir:="$run_dir" \
-  >"$run_dir/safety.log" 2>&1 &
-safety_pid=$!
-for _ in {1..50}; do
-  grep -q 'Managed nodes are active' "$run_dir/safety.log" 2>/dev/null && break
-  kill -0 "$safety_pid" 2>/dev/null || break
-  sleep .1
-done
-kill -0 "$safety_pid" 2>/dev/null || { echo 'Bộ dừng vật cản đã dừng; xem safety.log' >&2; exit 1; }
+start_safety_monitor "$run_dir"
 ensure_control_odom_healthy "$run_dir"
 
 trial_mode=(--arrive-at-c)

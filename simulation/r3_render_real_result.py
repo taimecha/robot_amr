@@ -54,6 +54,72 @@ def execution_poses(rows, target, pose_source='encoder'):
                 source='encoder' if use_encoder else 'control')
 
 
+def plot_yaw_tracking(ax_yaw, rows, odom, planned_base, target, path_label):
+    """Plot planned vs actual vehicle heading and tracking error from A to B."""
+    wall_vals = []
+    for row in rows:
+        try:
+            v = float(row.get('wall_s', ''))
+            wall_vals.append(v if math.isfinite(v) else None)
+        except (TypeError, ValueError):
+            wall_vals.append(None)
+    use_time = all(v is not None for v in wall_vals)
+    xs = ([v - wall_vals[0] for v in wall_vals] if use_time else list(range(len(odom))))
+
+    actual_deg = [math.degrees(wrap(p[2] - target[2])) for p in odom]
+    ref_deg = []
+    search_start = 0
+    for idx, (row, pose) in enumerate(zip(rows, odom)):
+        st = (row.get('state') or '').upper()
+        if st in ('STRAIGHT', 'BRAKING', 'LIFTING'):
+            ref_deg.append(0.0)
+            continue
+        best_j = search_start
+        best_d2 = float('inf')
+        end_j = min(len(planned_base), search_start + 80)
+        for j in range(search_start, end_j):
+            dx = planned_base[j][0] - pose[0]
+            dy = planned_base[j][1] - pose[1]
+            d2 = dx * dx + dy * dy
+            if d2 < best_d2:
+                best_d2 = d2
+                best_j = j
+        search_start = best_j
+        ref_deg.append(math.degrees(wrap(planned_base[best_j][2] - target[2])))
+
+    err_deg = [math.degrees(wrap(math.radians(a - r))) for a, r in zip(actual_deg, ref_deg)]
+    max_err = max((abs(e) for e in err_deg), default=0.0)
+    rms_err = math.sqrt(sum(e * e for e in err_deg) / len(err_deg)) if err_deg else 0.0
+
+    ax_yaw.set_facecolor('#f8fafc')
+    ax_yaw.axhline(0.0, color='#94a3b8', linewidth=1.0, linestyle=':', zorder=1)
+    ax_yaw.plot(xs, ref_deg, color='#2563eb', linewidth=2.2,
+                label='Góc tính toán theo quỹ đạo (°)', zorder=3)
+    ax_yaw.plot(xs, actual_deg, color='#f59e0b', linewidth=2.0, linestyle='--',
+                label='Góc thực tế của xe (°)', zorder=4)
+    ax_yaw.plot(xs, err_deg, color='#0f766e', linewidth=1.5, linestyle='-.',
+                label='Sai số bám góc (°)', zorder=3)
+
+    c_idx = next((i for i, r in enumerate(rows)
+                  if (r.get('state') or '').upper() in ('STRAIGHT', 'BRAKING', 'LIFTING')), None)
+    if c_idx is not None and 0 < c_idx < len(xs):
+        ax_yaw.axvline(xs[c_idx], color='#475569', linewidth=1.3, linestyle='--', zorder=2)
+        ax_yaw.text(xs[c_idx], 0.96, ' Điểm C (C→B thẳng)', transform=ax_yaw.get_xaxis_transform(),
+                    ha='left', va='top', fontsize=8.5, color='#334155', weight='bold')
+
+    ax_yaw.set_title(
+        f'Đồ thị bám góc hướng {path_label} · Sai số tối đa {max_err:.2f}° · '
+        f'RMS {rms_err:.2f}° · Góc cuối {actual_deg[-1]:+.2f}°',
+        fontsize=12.5, fontweight='bold', pad=8,
+    )
+    ax_yaw.set_xlabel('Thời gian từ lúc xuất phát tại A (s)' if use_time else 'Chỉ số mẫu', fontsize=11)
+    ax_yaw.set_ylabel('Góc hướng (°)', fontsize=11)
+    ax_yaw.tick_params(labelsize=10)
+    ax_yaw.grid(alpha=.25)
+    ax_yaw.legend(loc='best', framealpha=.95, fontsize=10)
+    return max_err, rms_err
+
+
 def render(plan_path, trial_dir, output, view='laptop', pose_source='encoder'):
     saved = json.loads(plan_path.read_text())
     plan = FrozenPlan(**{key: saved[key] for key in
@@ -89,8 +155,8 @@ def render(plan_path, trial_dir, output, view='laptop', pose_source='encoder'):
     planned_fork_xy = [pallet_view(p, target) for p in planned_fork]
     odom_xy = [pallet_view(p, target) for p in odom]
     executed_fork_xy = [pallet_view(p, target) for p in executed_fork]
-    fig = Figure(figsize=(12, 6), facecolor='white')
-    ax = fig.subplots()
+    fig = Figure(figsize=(12, 9.6), facecolor='white')
+    ax, ax_yaw = fig.subplots(2, 1, gridspec_kw={'height_ratios': [1.55, 1.0]})
     ax.set_facecolor('#f8fafc')
     deck = [pallet_view(p, target) for p in rectangle(target, (0., geometry['pallet_length'],
                               -geometry['pallet_width']/2, geometry['pallet_width']/2))]
@@ -166,31 +232,28 @@ def render(plan_path, trial_dir, output, view='laptop', pose_source='encoder'):
     ax.set_xlim(min(p[0] for p in all_xy)-.18, max(p[0] for p in all_xy)+.18)
     ax.set_ylim(min(p[1] for p in all_xy)-.18, max(p[1] for p in all_xy)+.18)
     ax.set_aspect('equal', adjustable='box')
-    ax.set_xlabel('X theo pallet (m)')
+    ax.set_xlabel('X theo pallet (m)', fontsize=11)
     configure_view(ax, view)
+    ax.yaxis.label.set_size(11)
+    ax.tick_params(labelsize=10)
     ax.grid(alpha=.22)
-    ax.legend(loc='best', framealpha=.95)
+    ax.legend(loc='best', framealpha=.95, fontsize=9.5)
     status = mission.get('status', 'UNKNOWN')
     initial_yaw = math.degrees(a_yaw)
+    a_error = errors(planned_base[0], target, geometry)
     final_error = errors(final_pose, target, geometry)
     final_yaw = math.degrees(final_error['yaw_error_rad'])
     control_yaw_error = math.degrees(wrap(final_control_yaw-target[2]))
-    tip_clearance_cm = 100*(final_error['gap_m']-geometry['fork_length'])
-    tip_label = (f'độ sâu chèn ước tính {-tip_clearance_cm:.1f} cm' if tip_clearance_cm < 0
-                 else f'đầu càng còn cách pallet {tip_clearance_cm:.1f} cm')
-    status_label = ('ĐÃ TỚI B · CÀNG NÂNG 8 CM' if status == 'PICKUP_COMPLETE' else
-                    'ĐÃ TỚI C' if status == 'C_ARRIVED' else
-                    'ĐÃ HẾT A→C · CÒN SAI SỐ C' if status == 'C_ALIGNMENT_WARNING' else
-                    'ĐÃ DỪNG TRƯỚC C' if status == 'C_DIAGNOSTIC_DONE' else status)
-    view_label = 'GÓC NHÌN LAPTOP · Y DƯƠNG XUỐNG' if view == 'laptop' else 'Y DƯƠNG LÊN'
+    b_target_pose = c if approach_only else b
+    b_pos_cm = 100.0 * math.hypot(final_pose[0] - b_target_pose[0], final_pose[1] - b_target_pose[1])
+    b_gap_mm = 1000.0 * final_error['gap_m']
     path_label = 'A → C' if approach_only else 'A → C → B'
-    ax.set_title(f'SƠ ĐỒ ƯỚC LƯỢNG {path_label} · {status_label} · {view_label}\n'
-                 f'Pallet: RGB-D khóa tại A  |  Xe: {heading_label}  |  '
-                 'không đo lại pallet lúc dừng\n'
-                 f'Góc tại A {initial_yaw:+.2f}° · góc cuối ước lượng {final_yaw:+.2f}° '
-                 f'(điều khiển {control_yaw_error:+.2f}°) · {tip_label}\n'
-                 f'Tâm odom → gốc càng: {geometry["base_fork"][0]*100:.2f} cm dọc xe '
-                 f'· {len(odom)} mẫu', fontsize=9.5)
+    end_name = 'C' if approach_only else 'B'
+    ax.set_title(
+        f'Tại A: khoảng cách {a_error["gap_m"]:.2f} m | lệch ngang {a_error["ey_m"]*100:+.1f} cm | góc {initial_yaw:+.2f}°\n'
+        f'Tại {end_name}: lệch vị trí {b_pos_cm:.2f} cm | góc {final_yaw:+.2f}° | khoảng hở mặt pallet {b_gap_mm:.1f} mm',
+        fontsize=13, fontweight='bold', pad=10,
+    )
     # Show the signed estimate explicitly. This is a heading vector, never a
     # physical measurement inferred from the operator's photograph.
     final_xy = odom_xy[-1]
@@ -206,6 +269,7 @@ def render(plan_path, trial_dir, output, view='laptop', pose_source='encoder'):
             ax.text(.99, .02, observed, transform=ax.transAxes, ha='right', va='bottom',
                     fontsize=9, color='#991b1b',
                     bbox=dict(facecolor='white', edgecolor='#991b1b', alpha=.95))
+    max_yaw_err, rms_yaw_err = plot_yaw_tracking(ax_yaw, rows, odom, planned_base, target, path_label)
     fig.tight_layout()
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=170)
@@ -215,6 +279,8 @@ def render(plan_path, trial_dir, output, view='laptop', pose_source='encoder'):
             'odom_samples': len(odom), 'plan_id': plan.plan_id, 'view': view,
             'pose_source': execution['source'], 'final_yaw_error_deg': final_yaw,
             'final_control_yaw_error_deg': control_yaw_error,
+            'yaw_tracking_max_error_deg': max_yaw_err,
+            'yaw_tracking_rms_error_deg': rms_yaw_err,
             'physical_pose_independently_measured': False}
 
 

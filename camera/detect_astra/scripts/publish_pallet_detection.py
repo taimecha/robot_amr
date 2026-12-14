@@ -35,6 +35,39 @@ from pallet_detection_selection import (evaluate_loaded_pallet_scene, PALLET_CLA
                                         MIN_PALLET_CONFIDENCE, MIN_BOX_CONFIDENCE)
 
 
+def annotate_detection_preview(image, boxes, classes, confidences, names, scene, inference_ms):
+    """Draw qualified detections, green accepted highlight, and verdict banner."""
+    visible = sorted(set(scene['pallet_indices']) | set(scene['box_indices']))
+    view = (draw_detections(image, boxes[visible], classes[visible], confidences[visible], names)
+            if visible else image.copy())
+    h, w = view.shape[:2]
+    if scene['accepted'] and scene['eligible_indices']:
+        pi = scene['eligible_indices'][0]
+        pb = [int(round(v)) for v in boxes[pi]]
+        cv2.rectangle(view, (pb[0], pb[1]), (pb[2], pb[3]), (40, 220, 80), 4, cv2.LINE_AA)
+        for bi in scene.get('pallet_cargo_map', {}).get(pi, ()):
+            bb = [int(round(v)) for v in boxes[bi]]
+            cv2.rectangle(view, (bb[0], bb[1]), (bb[2], bb[3]), (40, 220, 80), 3, cv2.LINE_AA)
+        banner_color = (30, 130, 45)
+        if scene.get('require_green'):
+            banner_text = (f"ACCEPT: GREEN LOADED PALLET (green={scene['green_loaded_pallet_count']}/{scene['pallet_count']}, "
+                           f"Box={scene['box_count']}) | {inference_ms:.0f} ms")
+        elif scene.get('require_cargo'):
+            banner_text = (f"ACCEPT: LOADED PALLET (loaded={scene['loaded_pallet_count']}/{scene['pallet_count']}, "
+                           f"Box={scene['box_count']}) | {inference_ms:.0f} ms")
+        else:
+            banner_text = f"ACCEPT: PALLET (pallet={scene['pallet_count']}) | {inference_ms:.0f} ms"
+    else:
+        banner_color = (30, 35, 175)
+        code = scene.get('rejection_code') or 'REJECT'
+        banner_text = (f"REJECT [{code}] (pallet={scene['pallet_count']}, "
+                       f"Box={scene['box_count']}) | {inference_ms:.0f} ms")
+    cv2.rectangle(view, (0, 0), (w, 34), banner_color, cv2.FILLED)
+    cv2.putText(view, banner_text, (10, 23), cv2.FONT_HERSHEY_SIMPLEX,
+                0.56, (255, 255, 255), 2, cv2.LINE_AA)
+    return view
+
+
 class DetectionNode(Node):
     VERIFY_RGBD_GRACE_S = RGBDHealth.WINDOW_S
     VERIFY_RGBD_TARGET_TIMEOUT_S = 1.5
@@ -527,7 +560,9 @@ class DetectionNode(Node):
         if preview_path is not None:
             try:
                 preview_path.parent.mkdir(parents=True, exist_ok=True)
-                annotated_rej = draw_detections(image, boxes, classes, confidence, result.names)
+                annotated_rej = annotate_detection_preview(
+                    image, boxes, classes, confidence, result.names,
+                    scene, (model_finished - model_started) * 1000.0)
                 cv2.imwrite(str(preview_path), annotated_rej, [cv2.IMWRITE_JPEG_QUALITY, 90])
             except OSError:
                 pass
@@ -569,14 +604,14 @@ class DetectionNode(Node):
             self.get_logger().warn('YOLO chưa có seed pallet hợp lệ: ' + detection.status)
             self.last_issue_log_wall = time.monotonic()
         if self.preview_publisher.get_subscription_count():
-            visible = sorted(set(scene['pallet_indices']) | set(scene['box_indices']))
-            annotated = draw_detections(image, boxes[visible], classes[visible],
-                                       confidence[visible], result.names)
+            annotated = annotate_detection_preview(
+                image, boxes, classes, confidence, result.names,
+                scene, (model_finished - model_started) * 1000.0)
             ok, jpeg = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if ok:
                 preview = CompressedImage(header=rgb_msg.header, format='jpeg', data=jpeg.tobytes())
                 with self.lock:
-                    if self.inference_enabled and generation == self.inference_generation:
+                    if generation == self.inference_generation:
                         self.preview_publisher.publish(preview)
         return True
 
